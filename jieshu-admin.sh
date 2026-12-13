@@ -36,7 +36,68 @@ case "${1:-}" in
     bash -c 'set -Eeuo pipefail; source /usr/local/lib/vless-reality/quota-lib.sh; (( EUID == 0 )) || vr_die "请用root执行"; [[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( PORT >= 1 && PORT <= 65535 )) || vr_die "端口非法"; vr_ensure_runtime_dirs; vr_acquire_lock_fd 7 "${VR_LOCK_DIR}/temp.lock" 120 "节点锁繁忙"; export VR_TEMP_LOCK_HELD=1; vr_pq_lock; T="$(vr_temp_meta_by_port "$PORT")"; vr_assert_expected_owner "$T"; Q="$(vr_quota_meta_file "$PORT")"; [[ -n "$T" && -f "$T" && -f "$Q" ]] || vr_die "节点或配额不存在"; TAG="$(vr_meta_get "$T" TAG)"; [[ "$(vr_meta_get "$Q" OWNER_KIND)" == temp && "$(vr_meta_get "$Q" OWNER_TAG)" == "$TAG" && "$(vr_meta_get "$Q" PORT)" == "$PORT" ]] || vr_die "配额归属异常"; [[ "$(vr_meta_get "$T" PQ_LIMIT_BYTES)" == "$(vr_meta_get "$Q" ORIGINAL_LIMIT_BYTES)" ]] || vr_die "原始配额不一致"; vr_pq_complete_renewal "$T" || vr_die "续期待恢复"; if [[ -n "${GIB:-}" ]]; then BYTES="$(vr_parse_gib_to_bytes "$GIB")" || vr_die "流量值非法"; else BYTES="$(vr_meta_get "$Q" ORIGINAL_LIMIT_BYTES)"; GIB="$(vr_meta_get "$T" PQ_GIB)"; fi; [[ "$BYTES" =~ ^[1-9][0-9]*$ ]] || vr_die "原始配额无效"; START="$(vr_meta_get "$T" CREATE_EPOCH)"; DURATION="$(vr_meta_get "$T" DURATION_SECONDS)"; EXPIRE="$(vr_meta_get "$T" EXPIRE_EPOCH)"; INTERVAL="$(vr_meta_get "$Q" RESET_INTERVAL_SECONDS)"; NEXT="$(vr_meta_get "$Q" NEXT_RESET_EPOCH)"; QCREATED="$(vr_meta_get "$Q" CREATED_EPOCH)"; for N in "$START" "$DURATION" "$EXPIRE" "$INTERVAL" "$NEXT" "$QCREATED"; do [[ "$N" =~ ^[0-9]+$ ]] || vr_die "时间配置错误"; done; NOW="$(date +%s)"; (( START > 0 && START <= NOW && EXPIRE > NOW && EXPIRE == START + DURATION )) || vr_die "节点已到期或日期异常"; if (( INTERVAL == 0 && NEXT == 0 )); then if (( DURATION > 2592000 )); then INTERVAL=2592000; NEXT=$((START + ((NOW-START)/INTERVAL+1)*INTERVAL)); fi; elif (( INTERVAL > 0 && NEXT > 0 )); then if (( NEXT <= NOW )); then NEXT=$((NEXT+((NOW-NEXT)/INTERVAL+1)*INTERVAL)); fi; else vr_die "自动重置配置不完整"; fi; BACKUP="$(mktemp -d "/root/pq-keepcycle-${PORT}-XXXXXXXX")"; chmod 700 "$BACKUP"; cp -p "$Q" "$BACKUP/quota.env"; cp -p "$T" "$BACKUP/node.env"; echo "备份完成: $BACKUP"; vr_pq_write_meta "$PORT" "$BYTES" 0 "$BYTES" temp "$TAG" "$DURATION" "$EXPIRE" "$NEXT" "$INTERVAL" "$QCREATED" "$NOW" "$NOW" 1; vr_pq_rebuild_port "$PORT" "$BYTES"; vr_meta_upsert "$T" PQ_LIMIT_BYTES "$BYTES"; vr_meta_upsert "$T" PQ_GIB "$GIB"; vr_meta_upsert "$Q" REBUILD_PENDING 0; vr_pq_unlock; flock -u 7; echo "已重置端口 $PORT 为 $GIB GiB"; if (( INTERVAL > 0 )); then TZ=Asia/Shanghai date -d "@$NEXT" "+下次自动重置: %F %T (北京时间)"; else echo "原本无自动重置，保持无自动重置"; fi; pq_audit.sh | grep -F "┃${PORT}│" || true'
     ;;
   quota-remaining)
-    bash -c 'set -Eeuo pipefail; (( EUID == 0 )) || { echo "请用root执行"; exit 1; }; source /usr/local/lib/vless-reality/common.sh; source /usr/local/lib/vless-reality/quota-lib.sh; [[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) || vr_die "端口无效"; WANT="$(vr_parse_gib_to_bytes "$LEFT_GIB")" || vr_die "剩余流量无效"; (( WANT > 0 )) || vr_die "剩余流量必须大于0"; vr_ensure_runtime_dirs; vr_acquire_lock_fd 7 "${VR_LOCK_DIR}/temp.lock" 120 "节点锁繁忙"; export VR_TEMP_LOCK_HELD=1; vr_pq_lock; T="$(vr_temp_meta_by_port "$PORT")"; vr_assert_expected_owner "$T"; Q="$(vr_quota_meta_file "$PORT")"; [[ -n "$T" && -f "$Q" ]] || vr_die "节点或配额不存在"; TAG="$(vr_meta_get "$T" TAG)"; [[ "$(vr_meta_get "$Q" OWNER_KIND)" == temp && "$(vr_meta_get "$Q" OWNER_TAG)" == "$TAG" && "$(vr_meta_get "$Q" PORT)" == "$PORT" ]] || vr_die "配额归属异常"; vr_pq_complete_renewal "$T" || vr_die "续期待恢复"; ORIG="$(vr_meta_get "$Q" ORIGINAL_LIMIT_BYTES)"; [[ "$ORIG" =~ ^[0-9]+$ && "$(vr_meta_get "$T" PQ_LIMIT_BYTES)" == "$ORIG" && "$(vr_meta_get "$Q" REBUILD_PENDING)" == 0 ]] || vr_die "配额元数据异常"; (( WANT <= ORIG )) || vr_die "剩余不能超过原始周期配额"; NEXT="$(vr_meta_get "$Q" NEXT_RESET_EPOCH)"; INTERVAL="$(vr_meta_get "$Q" RESET_INTERVAL_SECONDS)"; EXPIRE="$(vr_meta_get "$Q" EXPIRE_EPOCH)"; DURATION="$(vr_meta_get "$Q" DURATION_SECONDS)"; CREATED="$(vr_meta_get "$Q" CREATED_EPOCH)"; LAST="$(vr_meta_get "$Q" LAST_RESET_EPOCH)"; for V in "$NEXT" "$INTERVAL" "$EXPIRE" "$DURATION" "$CREATED" "$LAST"; do [[ "$V" =~ ^[0-9]+$ ]] || vr_die "时间元数据异常"; done; NOW="$(date +%s)"; (( INTERVAL > 0 && NEXT > NOW && EXPIRE > NOW )) || vr_die "无有效的未来自动重置"; IFS="|" read -r STATE TOTAL USED LEFT <<< "$(vr_pq_snapshot_unlocked "$PORT")"; [[ "$STATE" == active || "$STATE" == exhausted ]] && [[ "$TOTAL" == "$ORIG" ]] || vr_die "实时配额异常"; NEW_USED=$((ORIG-WANT)); vr_pq_write_meta "$PORT" "$ORIG" "$NEW_USED" "$WANT" temp "$TAG" "$DURATION" "$EXPIRE" "$NEXT" "$INTERVAL" "$CREATED" "$LAST" "$NOW" 1; vr_pq_rebuild_port "$PORT" "$WANT"; vr_meta_upsert "$Q" REBUILD_PENDING 0; vr_pq_unlock; echo "端口 $PORT 已设置当前剩余 ${LEFT_GIB} GiB；下周期恢复 $((ORIG/1073741824)) GiB"; TZ=Asia/Shanghai date -d "@$NEXT" "+下次重置：%F %T（北京时间）"'
+    (( EUID == 0 )) || { echo "请用root执行"; exit 1; }
+    source /usr/local/lib/vless-reality/quota-lib.sh
+    [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) || vr_die "端口无效"
+    [[ "$LEFT_GIB" =~ ^[0-9]{1,10}(\.[0-9]{1,6})?$ ]] || vr_die "剩余流量无效"
+    if [[ "$LEFT_GIB" =~ ^0+(\.0+)?$ ]]; then
+      WANT=0
+    else
+      WANT="$(vr_parse_gib_to_bytes "$LEFT_GIB")" || vr_die "剩余流量无效"
+    fi
+
+    vr_ensure_runtime_dirs
+    vr_acquire_lock_fd 7 "${VR_LOCK_DIR}/temp.lock" 120 "节点锁繁忙"
+    export VR_TEMP_LOCK_HELD=1
+    vr_pq_lock
+    T="$(vr_temp_meta_by_port "$PORT")"
+    vr_assert_expected_owner "$T"
+    Q="$(vr_quota_meta_file "$PORT")"
+    [[ -n "$T" && -f "$Q" ]] || vr_die "节点或配额不存在"
+    TAG="$(vr_meta_get "$T" TAG)"
+    [[ "$(vr_meta_get "$Q" OWNER_KIND)" == temp && "$(vr_meta_get "$Q" OWNER_TAG)" == "$TAG" && "$(vr_meta_get "$Q" PORT)" == "$PORT" ]] || vr_die "配额归属异常"
+    [[ "$(vr_meta_get "$T" DELETE_PENDING)" != 1 ]] || vr_die "节点正在删除"
+    vr_pq_complete_renewal "$T" || vr_die "续期待恢复"
+    ORIG="$(vr_meta_get "$Q" ORIGINAL_LIMIT_BYTES)"
+    [[ "$ORIG" =~ ^[1-9][0-9]{0,18}$ && "$(vr_meta_get "$T" PQ_LIMIT_BYTES)" == "$ORIG" && "$(vr_meta_get "$Q" REBUILD_PENDING)" == 0 ]] || vr_die "配额元数据异常"
+    (( WANT <= ORIG )) || vr_die "剩余不能超过原始周期配额"
+    START="$(vr_meta_get "$T" CREATE_EPOCH)"
+    NEXT="$(vr_meta_get "$Q" NEXT_RESET_EPOCH)"
+    INTERVAL="$(vr_meta_get "$Q" RESET_INTERVAL_SECONDS)"
+    EXPIRE="$(vr_meta_get "$Q" EXPIRE_EPOCH)"
+    DURATION="$(vr_meta_get "$Q" DURATION_SECONDS)"
+    CREATED="$(vr_meta_get "$Q" CREATED_EPOCH)"
+    LAST="$(vr_meta_get "$Q" LAST_RESET_EPOCH)"
+    for V in "$START" "$NEXT" "$INTERVAL" "$EXPIRE" "$DURATION" "$CREATED" "$LAST"; do
+      [[ "$V" =~ ^(0|[1-9][0-9]{0,11})$ ]] || vr_die "时间元数据异常"
+    done
+    [[ "$(vr_meta_get "$T" EXPIRE_EPOCH)" == "$EXPIRE" && "$(vr_meta_get "$T" DURATION_SECONDS)" == "$DURATION" ]] \
+      && (( START > 0 && CREATED > 0 && DURATION == EXPIRE - START )) || vr_die "节点与配额时间异常"
+    # 历史配额的重置锚点可能与节点创建时间不同。
+    if (( DURATION <= 2592000 )); then
+      (( INTERVAL == 0 && NEXT == 0 )) || vr_die "重置周期异常"
+    else
+      (( INTERVAL == 2592000 &&
+         ((NEXT > START && (NEXT - START) % INTERVAL == 0) ||
+          (NEXT > CREATED && (NEXT - CREATED) % INTERVAL == 0)) )) || vr_die "重置周期异常"
+    fi
+
+    IFS="|" read -r STATE TOTAL USED LEFT <<< "$(vr_pq_snapshot_unlocked "$PORT")"
+    [[ "$STATE" == active || "$STATE" == exhausted ]] && [[ "$TOTAL" == "$ORIG" ]] || vr_die "实时配额异常"
+    NOW="$(date +%s)"
+    (( START <= NOW && CREATED <= NOW && LAST <= NOW && EXPIRE > NOW )) || vr_die "节点已到期或时间异常"
+    (( NEXT == 0 || NEXT > NOW )) || vr_die "重置已到期，请等待结算"
+    vr_pq_write_meta "$PORT" "$ORIG" "$((ORIG-WANT))" "$WANT" temp "$TAG" \
+      "$DURATION" "$EXPIRE" "$NEXT" "$INTERVAL" "$CREATED" "$LAST" "$NOW" 1
+    vr_pq_rebuild_port "$PORT" "$WANT"
+    vr_meta_upsert "$Q" REBUILD_PENDING 0
+    vr_pq_unlock
+    echo "端口 $PORT 已设置当前剩余 $LEFT_GIB GiB"
+    if (( NEXT > 0 && NEXT < EXPIRE )); then
+      TZ=Asia/Shanghai date -d "@$NEXT" "+下次重置：%F %T（北京时间），恢复原总配额"
+    else
+      echo "到期前无自动重置"
+    fi
     ;;
   pause)
     ( [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( PORT <= 65535 )) || { echo "❌ 端口无效"; exit 1; }; T="pause_vless_$PORT"; if ! nft list table inet "$T" >/dev/null 2>&1; then nft -f - >/dev/null 2>&1 <<< "add table inet $T"$'\n'"add chain inet $T input { type filter hook input priority -20; policy accept; }"$'\n'"add rule inet $T input iifname != \"lo\" tcp dport $PORT reject with tcp reset"$'\n'"add rule inet $T input iifname != \"lo\" udp dport $PORT drop"; fi; R=$(nft list chain inet "$T" input 2>/dev/null) || R=""; if grep -Fq "iifname != \"lo\" tcp dport $PORT reject with tcp reset" <<<"$R" && grep -Fq "iifname != \"lo\" udp dport $PORT drop" <<<"$R"; then echo "✅ $PORT 已临时封禁（IPv4 + IPv6 + TCP + UDP）"; else echo "❌ $PORT 封禁失败或存在旧版规则；如存在旧版临时表，请先执行第 2 条解封，再重试"; exit 1; fi; )
