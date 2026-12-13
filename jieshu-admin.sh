@@ -30,7 +30,10 @@ case "${1:-}" in
 import os, runpy, sys
 family = sys.argv[2].split("-")[0]
 p = int(os.environ["PORT" if family in ("pause", "unpause") else "P"])
-owners = runpy.run_path(sys.argv[1])["Inventory"]().inspect(p, "pause" if family == "unpause" else family)[0]
+book = runpy.run_path(sys.argv[1])["Inventory"]()
+if family == "black":
+    book.check_black_write()
+owners = book.inspect(p, "pause" if family == "unpause" else family)[0]
 if any(owner not in ("-", "legacy") for owner in owners.values()):
     sys.exit("包含专属或异常规则，请从菜单处理")
 PY

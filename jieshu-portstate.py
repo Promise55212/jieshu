@@ -116,7 +116,7 @@ def describe(port, owner):
 
 
 def policy_owner(policy):
-    if not isinstance(policy, dict):
+    if not isinstance(policy, dict) or not policy:
         return "!"
     if "owner" not in policy:
         return "-"
@@ -179,6 +179,16 @@ class Inventory:
     def add(self, p, address, side, owner, line):
         self.bans.setdefault(p, {}).setdefault(address, [[], []])[side].append((owner, line))
 
+    def check_black_write(self):
+        # The legacy writer persists the whole table. A missing live row on a
+        # different port must not silently remove that row from the next boot.
+        if self.bad:
+            raise PortError("黑名单存在无法识别的规则，请先核查")
+        for port, addresses in self.bans.items():
+            for live, saved in addresses.values():
+                if sorted(o for o, _ in live) != sorted(o for o, _ in saved):
+                    raise PortError(f"端口 {port} 黑名单运行与持久化归属不一致，禁止重写整表")
+
     def inspect(self, p, family):
         p = str(p)
         if family == "black":
@@ -233,7 +243,10 @@ def snapshot(port, family):
         owners = {"*": policy_owner(policy)} if str(port) in policies else {}
         data = policy
     else:
-        owners, data = Inventory().inspect(port, family)
+        inventory = Inventory()
+        if family == "black":
+            inventory.check_black_write()
+        owners, data = inventory.inspect(port, family)
     digest = hashlib.sha256(json.dumps([owners, data], sort_keys=True).encode()).hexdigest()
     return owners, data, digest
 
@@ -364,7 +377,9 @@ def eligible_to_keep(port, reasons):
     if black.is_file() and any(f"jshcidr:{port}:" in row and "jieshu-node:" in row
                                for row in black.read_text(encoding="utf-8").splitlines()):
         return False
-    return not (PAUSES / str(port)).exists() and policy_owner(read_policies().get(str(port), {})) == "-"
+    policies = read_policies()
+    return not (PAUSES / str(port)).exists() and (
+        str(port) not in policies or policy_owner(policies[str(port)]) == "-")
 
 
 def marker(obj):

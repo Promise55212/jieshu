@@ -262,6 +262,11 @@ POLICY = "/usr/local/lib/jieshu-portstate.py"
 
 def owned_command(api, port, *args, env=None, owner=None, policy=(POLICY,)):
     owner = owner or api.run(*policy, "identity", port, capture=True)
+    if args[0] == "portbw":
+        installed = Path("/usr/local/sbin/portbw").resolve()
+        if (installed == Path("/usr/local/lib/portbw-tbf/portbw.py")
+                and installed.read_bytes() != Path(__file__).with_name("portbw.py").read_bytes()):
+            raise api.Failure("本机 TBF 版本与菜单不一致，请先安全升级限速组件")
     if (args[0] == "portbw" and owner != "-"
             and Path("/usr/local/sbin/portbw").resolve() == Path("/usr/local/lib/portbw/portbw.py")):
         raise api.Failure("旧版常驻 portbw 只支持独立端口策略，请使用其独立命令管理。")

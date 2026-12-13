@@ -499,6 +499,10 @@ def render_firewall(headers, rows, port):
     book = inventory(helper)
     family = "black" if "来源地址" in headers else "pause" if "封禁" in headers else "white"
     if family == "black" and book:
+        try:
+            book.check_black_write()
+        except RuntimeError as error:
+            print(f"需核查：{error}")
         for p in book.bad:
             if p.isdigit() and (not port or p == port):
                 visible.append((p, "—", "异常条目", "—", "规则异常", "无法确认"))
