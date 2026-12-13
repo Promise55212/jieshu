@@ -116,7 +116,7 @@ class MenuTests(unittest.TestCase):
         owned.assert_not_called()
 
     def test_batch_actions_use_stored_types_local_ports_and_defaults(self):
-        api = SimpleNamespace(Failure=ValueError, confirm=Mock(return_value=True))
+        api = SimpleNamespace(read=lambda _: {}, Failure=ValueError, confirm=Mock(return_value=True))
         owned = Mock()
         app = SimpleNamespace(script=Mock())
         rows = [("显示标签与类型不同", managed_node(52000, landing="nat")),
@@ -135,14 +135,14 @@ class MenuTests(unittest.TestCase):
                       "  4. 解除本机全部端口限速\n  5. 返回", listing)
         self.assertEqual([int(action.args[0].rsplit("？", 1)[1]) for action in api.confirm.call_args_list[:3]],
                          [52000, 52001, 52002])
-        self.assertEqual(api.confirm.call_args, call("确定解除本机全部端口限速（包括节点专属限速和独立限速）？"))
+        self.assertEqual(api.confirm.call_count, 3)
         expected = ("--up", "40", "--down", "40", "--trigger", "100", "--after", "60s",
                     "--auto-up", "18", "--auto-down", "18", "--hold", "120s", "--cooldown", "0s")
         self.assertEqual(owned.call_args_list, [
-            call(api, port, "portbw", "auto", "set", port, *expected, owner=INSTANCE)
+            call(api, port, "portbw", "auto", "set", port, *expected, owner=INSTANCE, env={"JIESHU_EXPECT_POLICY": "null"})
             for port in ("52000", "52001", "52002")
         ])
-        app.script.assert_called_once_with("portbw-install.sh", "clear")
+        app.script.assert_not_called()
 
     def test_batch_empty_cancel_and_unproven_nodes_do_not_write(self):
         api = SimpleNamespace(Failure=ValueError, confirm=Mock(side_effect=[False, True]))
@@ -164,7 +164,7 @@ class MenuTests(unittest.TestCase):
         expected = ("--up", "8", "--down", "9", "--trigger", "75", "--after", "4s",
                     "--auto-up", "2", "--auto-down", "3", "--hold", "15s", "--cooldown", "4s")
         self.assertEqual(owned.call_args_list, [
-            call(api, port, "portbw", "auto", "set", port, *expected, owner=INSTANCE)
+            call(api, port, "portbw", "auto", "set", port, *expected, owner=INSTANCE, env={"JIESHU_EXPECT_POLICY": "null"})
             for port in ("52012", "52013")
         ])
 
@@ -192,23 +192,27 @@ class MenuTests(unittest.TestCase):
         owned = Mock()
         with patch.dict(MENU["firewall"].__globals__, {
             "choose": Mock(side_effect=["white-del", None]), "owned_command": owned,
+            "rule_plan": lambda *a, **kw: (a[3], {"JIESHU_TARGET": a[3]}, None),
         }):
             MENU["firewall"](app, api, "40000", owner="a"*32)
         owned.assert_called_once_with(api, "40000", "bash", app.source / "jieshu-admin.sh",
-                                       "white-del", env={"PORT": "40000", "P": "40000"}, owner="a"*32)
+                                       "white-del", env={"PORT": "40000", "P": "40000", "JIESHU_TARGET": "a"*32},
+                                       owner="a"*32, policy=(sys.executable, "-I", app.source / "jieshu-portstate.py"))
         app.script.assert_not_called()
 
     def test_bulk_whitelist_removal_requires_confirmation_and_pins_ports(self):
         api = SimpleNamespace(installed=lambda _: False)
         script = Mock(return_value="【端口 40000】 正常\n【端口 40002】 正常")
-        app = SimpleNamespace(script=script)
+        app = SimpleNamespace(script=script, source=Path("/release"))
+        owned = Mock()
         with patch.dict(MENU["firewall"].__globals__, {
             "choose": Mock(side_effect=["white-clear", None]), "field": lambda *_: "全部",
+            "rule_plan": lambda *a, **kw: ("-", {"JIESHU_TARGET": "-"}, None), "owned_command": owned,
         }):
             MENU["firewall"](app, api)
         self.assertEqual(script.call_args_list[0].args, ("jieshu-admin.sh", "white-list"))
-        self.assertEqual(script.call_args_list[1].args, ("jieshu-admin.sh", "white-del", "--all"))
-        self.assertEqual(script.call_args_list[1].kwargs["env"]["JIESHU_WHITE_REMOVE_PORTS"], "40000,40002")
+        self.assertEqual([c.args[1] for c in owned.call_args_list], ["40000", "40002"])
+        self.assertTrue(all(c.args[-1] == "white-del" for c in owned.call_args_list))
 
     def test_bulk_whitelist_shell_forwards_all_flag(self):
         bash = os.environ.get("JIESHU_TEST_BASH") or shutil.which("bash")
@@ -255,11 +259,11 @@ class MenuTests(unittest.TestCase):
                     api = SimpleNamespace(run=Mock(return_value=current), confirm=Mock(return_value=True))
                     with patch.dict(MENU["limit_action"].__globals__, {
                         "integer": Mock(return_value=port), "decimal": Mock(return_value="12"),
+                        "rule_plan": lambda *a, **kw: (current, {"JIESHU_TARGET": current}, None),
                         "auto_limit_options": Mock(return_value={"after": "60s"}),
                     }):
                         MENU["limit_action"](app, api, action, selected, snapshot)
-                    expected = [] if snapshot else [call(*policy, "identity", port, "--allow-unmanaged", capture=True)]
-                    expected.append(call(*policy, "manage", port, current, "portbw", *args, env=None))
+                    expected = [call(*policy, "manage", port, current, "portbw", *args, env={"JIESHU_TARGET": current})]
                     self.assertEqual(api.run.call_args_list, expected)
 
     def test_limit_history_filters_events_in_all_four_queries(self):

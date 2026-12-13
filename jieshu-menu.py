@@ -268,6 +268,72 @@ def owned_command(api, port, *args, env=None, owner=None, policy=(POLICY,)):
     api.run(*policy, "manage", port, owner, *args, env=env)
 
 
+def rule_plan(api, p, family, owner=None, *, ips="", new=False, remove=False, batch=False):
+    helper = runpy.run_path(str(Path(__file__).with_name("jieshu-portstate.py")))
+    try:
+        current, kind, pending = helper["principal"](int(p))
+        owners, data, version = helper["snapshot"](p, family)
+    except (OSError, ValueError, KeyError, RuntimeError, TypeError, subprocess.SubprocessError) as exc:
+        raise api.Failure(f"端口 {p} 无法确认归属：{exc}") from exc
+    if pending or (owner and owner != current):
+        raise api.Failure("节点已变化或待清理，请重新查询")
+    if "!" in owners.values():
+        raise api.Failure(f"端口 {p} 归属异常，核对运行与持久化配置")
+    if ips:
+        requested = {ip.removesuffix("/32") for ip in ips.split()}
+        owners = {k: v for k, v in owners.items() if k in requested}
+        if new and owners:
+            raise api.Failure("以下黑名单已存在，未重复添加：" + "、".join(owners))
+        if remove and set(owners) != requested:
+            raise api.Failure("部分地址未登记，请重新核对")
+    if remove and not owners:
+        raise api.Failure("没有可解除的规则")
+    choices = {"-" if x == "legacy" else x for x in owners.values()}
+    if len(choices) > 1:
+        raise api.Failure("混合归属，请按归属分开移出指定地址")
+    target = next(iter(choices), current)
+    if target not in ("-", current):
+        raise api.Failure("规则已失配，禁止接管")
+    if kind == "主节点" and family != "limit" and choices and target != "-":
+        raise api.Failure("永久主节点的访问限制应为独立端口规则，请核查")
+    if owner and target != owner:
+        raise api.Failure("已有独立端口规则，请从主菜单处理")
+    if not choices and not owner:
+        if kind == "主节点" and family != "limit":
+            target = "-"
+        elif kind not in ("主节点", "无受管节点"):
+            choice = field(f"端口 {p} · {kind}  1. 节点专属（随节点清理）  2. 独立端口（长期保留）  0. 返回", "1")
+            if choice not in ("1", "2"):
+                raise api.Failure("已取消")
+            target = current if choice == "1" else "-"
+    label = "独立端口" if target == "-" else "节点专属"
+    if not batch:
+        print(f"本机端口 {p} · {kind} · {label}" + (f" · {len(owners)} 条" if owners else " · 新建"))
+    return current, dict(JIESHU_FAMILY=family, JIESHU_TARGET=target, JIESHU_VERSION=version), data
+
+
+def clear_group(app, api, family, ports):
+    plans = {}
+    for p in sorted(set(ports), key=int):
+        plans[p] = rule_plan(api, p, family, remove=True, batch=True)
+    if not plans:
+        return
+    independent = [p for p, (_, env, _) in plans.items() if env["JIESHU_TARGET"] == "-"]
+    print("解除端口：" + "、".join(plans))
+    print(f"节点专属 {len(plans)-len(independent)}，独立端口 {len(independent)}：" + "、".join(independent))
+    if field("包含以上全部归属，输入 全部 确认解除") != "全部":
+        return
+    for p, (current, env, _) in plans.items():
+        if family == "white":
+            command = ("bash", app.source / "jieshu-admin.sh", "white-del")
+            env.update(PORT=p, P=p)
+        else:
+            command = ("portbw", "del", p)
+        owned_command(api, p, *command, env=env, owner=current,
+                      policy=(sys.executable, "-I", app.source / "jieshu-portstate.py"))
+        print(f"已解除端口 {p}")
+
+
 def firewall(app, api, selected_port=None, *, owned=True, owner=None):
     rows = [("查看端口封禁", "pause-list"), ("查看来源黑名单", "black-list"),
             ("查看来源白名单", "white-list"), ("封禁端口", "pause"), ("恢复端口", "unpause"),
@@ -278,7 +344,7 @@ def firewall(app, api, selected_port=None, *, owned=True, owner=None):
             rows.append(("从 SOCKS5 成功访问历史创建白名单", "white-history"))
         rows.append(("批量解除全部来源白名单", "white-clear"))
     labels = {action: label for label, action in rows}
-    submenu(api, "访问限制", rows,
+    submenu(api, "访问限制" + (" · 节点专属" if selected_port and owned else ""), rows,
             lambda op: firewall_action(app, api, op, labels[op], selected_port, owned, owner))
 
 
@@ -287,8 +353,7 @@ def firewall_action(app, api, operation, label, selected_port, owned, owner):
         report = app.script("jieshu-admin.sh", "white-list", capture=True)
         view = runpy.run_path(str(Path(__file__).with_name("jieshu-views.py")))["whitelist_view"]
         ports = dict.fromkeys(view(report))
-        if ports and field("这些端口将不再限制来源 IP。输入 全部 确认") == "全部":
-            app.script("jieshu-admin.sh", "white-del", "--all", env={"JIESHU_WHITE_REMOVE_PORTS": ",".join(ports)})
+        clear_group(app, api, "white", ports)
         return
     if operation == "white-history":
         runpy.run_path(str(app.source / "jieshu-history.py"))["menu"](app, api, integer)
@@ -301,6 +366,8 @@ def firewall_action(app, api, operation, label, selected_port, owned, owner):
             views["blacklist_view" if operation == "black-list" else "pause_view"](api, selected_port)
         return
     p = selected_port or integer(api, "本机监听端口（请核对，尤其是 SSH 端口）", 1, 65535)
+    if selected_port and owned and not owner:
+        raise api.Failure("节点实例身份缺失，禁止修改")
     env = {"PORT": p, "P": p}
     if operation in ("black-add", "black-del"):
         addresses = field("IPv4 或规范 CIDR，多个用空格分隔").split()
@@ -317,23 +384,33 @@ def firewall_action(app, api, operation, label, selected_port, owned, owner):
             raise api.Failure("至少输入一个放行地址。")
         env.update(PROTO=proto, IPS4=" ".join(str(ipaddress.IPv4Address(item)) for item in v4),
                    IPS6=" ".join(str(ipaddress.IPv6Address(item)) for item in v6))
+    family = "pause" if operation in ("pause", "unpause") else operation.split("-")[0]
+    current, scope, _ = rule_plan(api, p, family, owner if owned else None, ips=env.get("IPS", ""),
+                                  new=operation == "black-add",
+                                  remove=operation in ("unpause", "black-del", "white-del", "black-clear"))
+    env.update(scope)
     if api.confirm(f"{label}，目标本机端口 {p}，继续？"):
-        if owned and selected_port and operation == "pause":
-            owner = owner or api.run(POLICY, "identity", p, capture=True)
-            api.run(POLICY, "pause", p, owner)
-        elif owned and selected_port:
-            owned_command(api, p, "bash", app.source / "jieshu-admin.sh", operation, env=env, owner=owner)
+        if scope["JIESHU_TARGET"] != "-" and operation == "pause":
+            api.run(sys.executable, "-I", app.source / "jieshu-portstate.py", "pause", p, current, env=env)
         else:
-            app.script("jieshu-admin.sh", operation, env=env)
+            owned_command(api, p, "bash", app.source / "jieshu-admin.sh", operation, env=env, owner=current,
+                          policy=(sys.executable, "-I", app.source / "jieshu-portstate.py"))
 
 
-def auto_limit_options(api, *, after="45s"):
+def auto_limit_options(api, *, after="45s", previous=None):
     parameters = (
         ("up", "基础上传 Mbps", "40"), ("down", "基础下载 Mbps", "40"),
         ("trigger", "触发阈值百分比", "100"), ("after", "连续触发时长（秒填 s，分钟填 m）", after),
         ("auto-up", "降档上传 Mbps", "18"), ("auto-down", "降档下载 Mbps", "18"),
         ("hold", "保护时长（如 120s）", "120s"), ("cooldown", "冷却时长（如 0s）", "0s"),
     )
+    if previous and previous.get("auto"):
+        auto = previous["auto"]
+        values = {d: f"{previous['base'][d]/1e6:.6f}".rstrip("0").rstrip(".") for d in ("up", "down")}
+        values.update({"auto-"+d: f"{auto['limit'][d]/1e6:.6f}".rstrip("0").rstrip(".") for d in ("up", "down")})
+        values.update({key: f"{auto[key]}s" for key in ("after", "hold", "cooldown")})
+        values["trigger"] = f"{auto['trigger_bp']/100:g}"
+        return {key: field(label, values[key]) for key, label, _ in parameters}
     profile = choose("自动限速参数", [("使用默认值", "default"), ("自定义", "custom")])
     if not profile:
         return None
@@ -403,8 +480,8 @@ def batch_limit(app, api):
 
 def batch_limit_action(app, api, action):
     if action == "clear":
-        if api.confirm("确定解除本机全部端口限速（包括节点专属限速和独立限速）？"):
-            app.script("portbw-install.sh", "clear")
+        policies = api.read(Path("/var/lib/portbw-tbf/policies.json")).get("ports", {})
+        clear_group(app, api, "limit", policies)
         return
     landing = {"wg": "nat", "vless": "local"}.get(action)
     nodes = [node for _, node in node_rows(api)]
@@ -423,6 +500,14 @@ def batch_limit_action(app, api, action):
     if not targets:
         print(f"没有可选的{BATCH_LIMIT_TYPES[action]}。")
         return
+    helper = runpy.run_path(str(Path(__file__).with_name("jieshu-portstate.py")))
+    try:
+        before = helper["read_policies"]()
+    except (RuntimeError, KeyError, TypeError) as exc:
+        raise api.Failure("无法核对已有策略") from exc
+    conflicts = [n["port"] for n in targets if n["port"] in before and
+                 helper["policy_owner"](before[n["port"]]) != n.get("instance")]
+    print(f"目标节点专属 {len(ports)} 个端口，独立或异常策略将拒绝覆盖 {len(conflicts)} 个：" + "、".join(conflicts))
     options = auto_limit_options(api, after="60s")
     if options is None or not api.confirm("为以下端口设置自动限速并重设其限速状态？"
                                           + "、".join(map(str, sorted(ports)))):
@@ -434,7 +519,8 @@ def batch_limit_action(app, api, action):
             owner = n.get("instance")
             if not isinstance(owner, str) or not re.fullmatch(r"[0-9a-f]{32}", owner):
                 raise api.Failure("无法确认所选节点实例。")
-            owned_command(api, n["port"], "portbw", "auto", "set", n["port"], *args, owner=owner)
+            owned_command(api, n["port"], "portbw", "auto", "set", n["port"], *args, owner=owner,
+                          env={"JIESHU_EXPECT_POLICY": json.dumps(before.get(n["port"]))})
             applied += 1
         except (api.Failure, OSError, subprocess.SubprocessError) as error:
             print(f"端口 {n['port']} 未更新：{error}")
@@ -448,7 +534,7 @@ def limiter(app, api, selected_port=None, *, owner=None):
                ("启用自动限速", "auto"), ("关闭自动限速", "off"), ("取消此端口限速", "del")]
     if not selected_port:
         actions.extend((("核查全部限速的内核规则", "audit"), ("批量限速", "batch")))
-    submenu(api, "端口限速", actions,
+    submenu(api, "端口限速" + (" · 节点专属" if owner else ""), actions,
             lambda action: limit_action(app, api, action, selected_port, owner))
 
 
@@ -476,14 +562,19 @@ def limit_action(app, api, action, selected_port, owner):
     p = selected_port or integer(api, "限制的本机端口", 1, 65535)
     # Use the release's helper on portbw-only installations as well.
     policy = (sys.executable, "-I", app.source / "jieshu-portstate.py")
-    owner = owner or api.run(*policy, "identity", p, "--allow-unmanaged", capture=True)
+    owner, env, previous = rule_plan(api, p, "limit", owner, remove=action in ("off", "del"))
+    if previous and previous.get("auto"):
+        if action == "set" and not api.confirm("设置静态限速将关闭现有自动模式，继续？"):
+            return
+        if action in ("up", "down"):
+            print("仅修改基础速度，保留自动参数及保护、冷却截止时间。")
     if action in ("set", "auto", "up", "down"):
         if action == "set":
             args = ["portbw", "set", p, decimal(api, "上传 Mbps"), decimal(api, "下载 Mbps")]
         elif action in ("up", "down"):
             args = ["portbw", action, p, decimal(api, "上传 Mbps" if action == "up" else "下载 Mbps")]
         else:
-            options = auto_limit_options(api)
+            options = auto_limit_options(api, previous=previous)
             if options is None:
                 return
             args = ["portbw", "auto", "set", p, *auto_limit_args(options)]
@@ -491,7 +582,7 @@ def limit_action(app, api, action, selected_port, owner):
         args = ["portbw", "auto", "off", p] if action == "off" else ["portbw", "del", p]
     else:
         return
-    owned_command(api, p, *args, owner=owner, policy=policy)
+    owned_command(api, p, *args, owner=owner, policy=policy, env=env)
 
 
 def find_port(api, value, rows=None):
@@ -634,6 +725,8 @@ def node_action(app, api, node):
     elif action == "firewall":
         firewall(app, api, p, owned=not node["main"], owner=owner)
     elif action == "limit":
+        if not owner and not node["main"]:
+            raise api.Failure("节点实例身份缺失，禁止修改")
         if not owner:
             owner = api.run(sys.executable, "-I", app.source / "jieshu-portstate.py", "identity", p, capture=True)
         limiter(app, api, p, owner=owner)

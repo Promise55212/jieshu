@@ -185,11 +185,18 @@ def snapshot(api, *, check_wg=True):
             fields = data.get("concat", ()) if isinstance(data, dict) else ()
             if fields:
                 bans.add(str(fields[-1]))
+    helper = ownership()
+    book = inventory(helper)
+    badges = {"节点专属": "[专]", "独立端口": "[独]", "旧版独立": "[旧]", "混合归属": "[混]"}
+    policy_labels = {}
     policies = {}
     if Path("/var/lib/portbw-tbf/policies.json").is_file():
         raw_limits = output(api, "portbw", "report", "--json")
         if raw_limits:
-            policies = {str(x["port"]): x["directions"] for x in json.loads(raw_limits)}
+            for item in json.loads(raw_limits):
+                key = str(item["port"])
+                policies[key] = item["directions"]
+                policy_labels[key] = helper["describe"](key, helper["policy_owner"](item.get("policy")))
         else:
             policies = dict.fromkeys(api.read(Path("/var/lib/portbw-tbf/policies.json")).get("ports", {}))
     kernel = None
@@ -286,6 +293,13 @@ def snapshot(api, *, check_wg=True):
         status = "清理中" if n["deleting"] else "已到期" if n["expires"] and n["expires"] <= now else (
             "无法确认" if ss is None or units is None else "运行中" if unit_status.get(n["unit"]) == "active"
             and p in listeners else "服务或监听异常")
+        if book and (p in book.bans or p in book.bad) and "黑名单" not in restriction:
+            restriction.append("黑名单未加载")
+        scopes = {"封禁": "pause", "黑名单": "black", "白名单": "white"}
+        restriction = [item + badges.get(rule_label(helper, book, p, family), "[!]")
+                       for item in restriction for name, family in scopes.items() if name in item]
+        if p in policies:
+            n["limit_badge"] = badges.get(policy_labels.get(p), "[!]")
         flags = policies.get(p, {})
         n.update(firewall="、".join(restriction) or ("无法确认" if rules is None else "无"),
                  limit=("无法确认" if flags is None else " / ".join(
@@ -444,11 +458,57 @@ def protocol_groups(entries, *, merge=True):
             yield protocol, entries[protocol]
 
 
+def ownership():
+    return runpy.run_path(str(Path(__file__).with_name("jieshu-portstate.py")))
+
+
+def inventory(helper):
+    try:
+        return helper["Inventory"]()
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def rule_label(helper, book, p, family, address=None):
+    if book is None:
+        return "无法确认"
+    try:
+        rows, _ = book.inspect(p, family)
+        if address:
+            return helper["describe"](p, rows.get(address, "!"))
+        labels = {helper["describe"](p, owner) for owner in rows.values()}
+        for issue in ("归属异常", "无法确认", "已失配", "待清理"):
+            if issue in labels:
+                return issue
+        return "混合归属" if len(labels) > 1 else next(iter(labels), "无法确认")
+    except (OSError, ValueError, KeyError):
+        return "无法确认"
+
+
+def summarize(labels):
+    problems = sorted({p + " " + label for p, label in labels if label in
+                       ("已失配", "待清理", "归属异常", "无法确认")})
+    if problems:
+        print("需核查（含运行与持久化归属冲突）：" + "、".join(problems))
+
+
 def render_firewall(headers, rows, port):
     visible = sorted((row for row in rows if port is None or row[0] == port),
                      key=lambda row: int(row[0]))
+    helper = ownership()
+    book = inventory(helper)
+    family = "black" if "来源地址" in headers else "pause" if "封禁" in headers else "white"
+    if family == "black" and book:
+        for p in book.bad:
+            if p.isdigit() and (not port or p == port):
+                visible.append((p, "—", "异常条目", "—", "规则异常", "无法确认"))
+        if "*" in book.bad:
+            print("黑名单存在无法确认端口的异常规则")
     if visible:
-        render_table(headers, visible, right=(0,))
+        labeled = [(*r, rule_label(helper, book, r[0], family, r[2] if family == "black" else None))
+                   for r in visible]
+        render_table((*headers, "归属"), labeled, right=(0,))
+        summarize((r[0], r[-1]) for r in labeled)
     else:
         print(f"端口 {port} 无此类访问限制。" if port else "当前无此类访问限制。")
 
@@ -748,6 +808,10 @@ def node_detail(node, result):
 
 
 def render(nodes):
+    print("[专] 节点专属  [独] 独立端口  [旧] 旧版独立  [混] 混合归属  [!] 需核查")
+    issues = [str(n["port"]) for n in nodes if "[!]" in n.get("firewall", "") or n.get("limit_badge") == "[!]"]
+    if issues:
+        print("归属待核查端口：" + "、".join(issues))
     rows, compact = [], []
     wg_notes = []
     now = int(time.time())
@@ -782,7 +846,7 @@ def render(nodes):
         if status == "运行中" and n.get("guard") in ("防护异常", "无法确认"):
             status += "\n" + n["guard"]
         ttl, expires = countdown(n["ttl"]), timestamp(n["expires"]).replace(" ", "\n")
-        speed = rate_cell(n["limit"])
+        speed = rate_cell(n["limit"]) + n.get("limit_badge", "")
         firewall = n["firewall"].replace("、", "\n")
         quota = quota_state if unlimited else f"{quota_state}\n总{total}\n用{used}\n余{left}\n{percent}"
         guards = firewall if wg == "—" else f"{firewall}\nWG {wg}"
@@ -858,13 +922,18 @@ def render_limit_status(items):
             if view.get("error"):
                 notes.append(f"{entry['port']} {direction}：{view['error']}")
     print("速率单位 Mbps")
+    helper = ownership()
+    labels = {str(item["port"]): helper["describe"](item["port"], helper["policy_owner"](item.get("policy"))) for item in items}
+    rows = [(*row, labels[row[0]]) for row in rows]
+    summarize(labels.items())
     render_table(("端口", "方向", "生效限速", "阶段", "实时速率", "窗口均速", "累计时间", "剩余保护/冷却",
-                  "丢包", "内核"), rows, right=(0, 2, 4, 5, 6, 7, 8))
+                  "丢包", "内核", "归属"), rows, right=(0, 2, 4, 5, 6, 7, 8))
     for note in notes:
         print(note)
 
 
 def render_limit_summary(api, items):
+    helper = ownership()
     listeners = output(api, "ss", "-Hltnu")
     listened = {line.split()[4].rsplit(":", 1)[-1] for line in (listeners or "").splitlines()
                 if len(line.split()) > 4}
@@ -884,10 +953,11 @@ def render_limit_summary(api, items):
         listening = "无法确认" if listeners is None else "是" if p in listened else "否"
         healthy = "正常" if all(d["healthy"] for d in (up, down)) else "异常"
         rows.append((p, "自动" if auto else "静态", current, normal, reduced, phase,
-                     *tuning, listening, healthy))
+                     *tuning, listening, healthy, helper["describe"](p, helper["policy_owner"](policy))))
+    summarize((row[0], row[-1]) for row in rows)
     print("单位 Mbps（上传/下载）")
     render_table(("端口", "模式", "当前", "基础", "降速", "阶段", "阈值", "持续", "保护",
-                  "冷却", "监听", "内核"), rows, right=(0, 2, 3, 4, 6, 7, 8, 9))
+                  "冷却", "监听", "内核", "归属"), rows, right=(0, 2, 3, 4, 6, 7, 8, 9))
 
 
 def limit_view(api, port=None, *, detailed=False, audit=False):

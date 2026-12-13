@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -59,31 +60,182 @@ def env_record(path):
                 if "=" in line and not line.lstrip().startswith("#"))
 
 
-def identity_at(port, *, allow_unmanaged=False):
-    targets = []
+def principal(port):
+    """Return the identity, node class and lifecycle independently of rule ownership."""
+    matches = []
     main = VLESS / "main/main.env"
     if main.is_file():
         n = env_record(main)
         if n["PORT"] == str(port):
-            # The permanent node keeps its UUID on regular installs and restarts.
-            targets.append(vless_owner("main", "main", n["UUID"]))
+            matches.append((vless_owner("main", "main", n["UUID"]), "主节点", False))
     for path in (VLESS / "temp").glob("*.env"):
         n = env_record(path)
         if n.get("PORT") == str(port):
-            targets.append(vless_owner(n["TAG"], n["CREATE_EPOCH"], n["UUID"]))
-            if n.get("DELETE_PENDING") == "1" or int(n["EXPIRE_EPOCH"]) <= int(time.time()):
-                raise PortError("目标节点已到期或正在删除")
+            matches.append((vless_owner(n["TAG"], n["CREATE_EPOCH"], n["UUID"]), "临时节点",
+                            n.get("DELETE_PENDING") == "1" or int(n["EXPIRE_EPOCH"]) <= time.time()))
     for path in (SOCKS / "nodes").glob("*.json"):
         n = json.loads(path.read_text(encoding="utf-8"))
         if n["port"] == port:
-            if n["phase"] != "active" or n["expires"] <= int(time.time()):
-                raise PortError("目标节点已到期、正在创建或删除")
-            targets.append(n["instance"])
-    if not targets and allow_unmanaged:
-        return UNMANAGED
-    if len(targets) != 1:
+            matches.append((n["instance"], "SOCKS5", n["phase"] != "active" or n["expires"] <= time.time()))
+    if not matches:
+        return UNMANAGED, "无受管节点", False
+    if len(matches) != 1 or not valid_id(matches[0][0]):
         raise PortError("不能唯一确认端口对应的节点实例")
-    return targets[0]
+    return matches[0]
+
+
+def valid_id(value):
+    return isinstance(value, str) and bool(re.fullmatch("[0-9a-f]{32}", value))
+
+
+def identity_at(port, *, allow_unmanaged=False):
+    owner, _, pending = principal(port)
+    if pending:
+        raise PortError("目标节点已到期或正在删除")
+    if owner == UNMANAGED and not allow_unmanaged:
+        raise PortError("不能唯一确认端口对应的节点实例")
+    return owner
+
+
+def describe(port, owner):
+    if owner == "-":
+        return "独立端口"
+    if owner == "legacy":
+        return "旧版独立"
+    if not valid_id(owner):
+        return "归属异常"
+    try:
+        current, _, pending = principal(int(port))
+    except PortError:
+        return "归属异常"
+    except (OSError, KeyError, TypeError, ValueError):
+        return "无法确认"
+    if current != owner:
+        return "已失配"
+    return "待清理" if pending else "节点专属"
+
+
+def policy_owner(policy):
+    if not isinstance(policy, dict):
+        return "!"
+    if "owner" not in policy:
+        return "-"
+    return policy["owner"] if valid_id(policy["owner"]) else "!"
+
+
+def stored(path):
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def line_owner(line):
+    if "comment" not in line and "jieshu-node" not in line:
+        return "-"
+    found = re.search(r' comment "jieshu-node:([a-f0-9]{32})"$', line)
+    return found[1] if found and line.count("comment") == 1 else "!"
+
+
+class Inventory:
+    """Only retain the rule families managed by this menu; never compare packet counters."""
+    def __init__(self):
+        self.tables = {}
+        self.bans = {}
+        self.bad = set()
+        text = run("nft", "-n", "list", "ruleset").stdout
+        for name, body in re.findall(r"(?ms)^table inet (\w+) \{\n(.*?)^\}", text):
+            if PORT_TABLE.fullmatch(name) or name in ("jsh_cidrban", "jsh_ipban"):
+                self.tables[name] = re.sub(r"counter packets \d+ bytes \d+", "counter", body)
+        for name, path in (("jsh_cidrban", "jsh-cidrban.nft"), ("jsh_ipban", "jsh-ipban.nft")):
+            for side, body in enumerate((self.tables.get(name), stored(Path("/etc") / path))):
+                if not body:
+                    continue
+                if name == "jsh_ipban":
+                    if "jieshu-node" in body:
+                        self.bad.add("*")
+                    for ip, p in re.findall(r"([\d.]+) \. (\d+)", body):
+                        self.add(p, ip, side, "legacy", ip)
+                    continue
+                body = re.sub(r"counter packets \d+ bytes \d+", "counter", body)
+                for line in map(str.strip, body.splitlines()):
+                    if "jshcidr:" not in line and "drop" not in line and "jieshu-node" not in line:
+                        continue
+                    match = re.search(r'comment "jshcidr:(\d+):([\d./]+)(?: jieshu-node:([0-9a-f]{32}))?"$', line)
+                    if not match:
+                        port = re.search(r"(?:dport |jshcidr:)(\d+)", line)
+                        self.bad.add(port[1] if port else "*")
+                        continue
+                    p, address, owner = match.groups()
+                    try:
+                        address = str(ipaddress.IPv4Network(address)).removesuffix("/32")
+                    except ValueError:
+                        self.bad.add(p)
+                        continue
+                    if not re.fullmatch(rf'ip saddr {re.escape(address)}(?:/32)? (?:meta l4proto \{{[^}}]+\}} th|tcp|udp) dport {p} (?:counter )?drop comment "[^"]+"', line):
+                        owner = "!"
+                    self.add(p, address, side, owner or "-", line)
+
+    def add(self, p, address, side, owner, line):
+        self.bans.setdefault(p, {}).setdefault(address, [[], []])[side].append((owner, line))
+
+    def inspect(self, p, family):
+        p = str(p)
+        if family == "black":
+            data = self.bans.get(p, {})
+            rows = {}
+            for address, sides in data.items():
+                owners = {o for side in sides for o, _ in side}
+                rows[address] = owners.pop() if len(owners) == 1 and all(len(s) <= 1 for s in sides) else "!"
+            if p in self.bad or "*" in self.bad:
+                rows["异常条目"] = "!"
+            return rows, data
+        white = family == "white"
+        name = ("s5wl_" if white else "pause_vless_") + p
+        live = self.tables.get(name)
+        saved = stored(WHITE / (p + ".nft") if white else PAUSES / p)
+        enabled = white and (Path("/etc/systemd/system/sysinit.target.wants") / f"jsh-whitelist@{p}.service").is_symlink()
+        data = (live, saved, enabled)
+        owners = set()
+        if live is not None:
+            if "hook input" not in live or live.count("chain ") != 1:
+                owners.add("!")
+            lines = [s.strip() for s in live.splitlines() if re.search(r"\b(?:dport|drop|reject|comment|accept)\b", s) and "hook input" not in s]
+            if not lines or any(not re.search(rf"\b(?:tcp|udp) dport {p}\b", s) or
+                                not re.search(r"\b(drop|reject)\b", s) for s in lines):
+                owners.add("!")
+            if not white:
+                expected = {f'iifname != "lo" tcp dport {p} reject with tcp reset',
+                            f'iifname != "lo" udp dport {p} drop'}
+                if len(lines) != 2 or {s.split(" comment ")[0] for s in lines} != expected:
+                    owners.add("!")
+            owners.update(map(line_owner, lines))
+        if saved is not None:
+            if white:
+                if not saved.startswith(f"add table inet {name}\nadd chain inet {name} input "):
+                    owners.add("!")
+                lines = [s.strip() for s in saved.splitlines() if s.strip() and not s.startswith(("add table ", "add chain "))]
+                if not lines or any(not s.startswith(f"add rule inet {name} input ") or
+                                    not re.search(rf"\b(?:tcp|udp) dport {p}\b.*drop", s) for s in lines):
+                    owners.add("!")
+                owners.update(map(line_owner, lines))
+            else:
+                owners.add(saved.strip() if valid_id(saved.strip()) else "!")
+        elif enabled:
+            owners.add("!")
+        return ({"*": next(iter(owners)) if len(owners) == 1 else "!"} if owners else {}), data
+
+
+def snapshot(port, family):
+    if family == "limit":
+        policies = read_policies()
+        policy = policies.get(str(port))
+        owners = {"*": policy_owner(policy)} if str(port) in policies else {}
+        data = policy
+    else:
+        owners, data = Inventory().inspect(port, family)
+    digest = hashlib.sha256(json.dumps([owners, data], sort_keys=True).encode()).hexdigest()
+    return owners, data, digest
 
 
 def ruleset():
@@ -91,9 +243,13 @@ def ruleset():
 
 
 def read_policies():
-    if not TBF.exists():
+    raw = stored(TBF)
+    if raw is None:
         return {}
-    return json.loads(TBF.read_text(encoding="utf-8"))["ports"]
+    config = json.loads(raw)
+    if not isinstance(config, dict) or config.get("version") != 1 or not isinstance(config.get("ports"), dict):
+        raise PortError("TBF 配置无法确认")
+    return config["ports"]
 
 
 def inspect_ports():
@@ -195,7 +351,11 @@ def eligible_to_keep(port, reasons):
         allowed.update(("TBF 内核 IFB","TBF 内核过滤规则"))
     if not set(reasons) <= allowed:
         return False
-    if any(marker(row) for rows in policy_owners(port).values() for row in rows):
+    book = Inventory()
+    if any(o not in ("-", "legacy") for family in ("black", "white", "pause")
+           for o in book.inspect(port, family)[0].values()):
+        return False
+    if any("jieshu-node" in row.get("comment", "") for rows in policy_owners(port).values() for row in rows):
         return False
     saved = WHITE / f"{port}.nft"
     if saved.is_file() and "jieshu-node:" in saved.read_text(encoding="utf-8"):
@@ -204,7 +364,7 @@ def eligible_to_keep(port, reasons):
     if black.is_file() and any(f"jshcidr:{port}:" in row and "jieshu-node:" in row
                                for row in black.read_text(encoding="utf-8").splitlines()):
         return False
-    return not (PAUSES / str(port)).exists() and not read_policies().get(str(port), {}).get("owner")
+    return not (PAUSES / str(port)).exists() and policy_owner(read_policies().get(str(port), {})) == "-"
 
 
 def marker(obj):
@@ -229,6 +389,8 @@ def pause(port, owner, restore=False):
     path = PAUSES / str(port)
     mark = f"jieshu-node:{owner}"
     rows = policy_owners(port).get(table, [])
+    if path.exists() and path.read_text(encoding="ascii").strip() != owner:
+        raise PortError("封禁登记属于其他实例")
     if rows and not all(marker(row) == owner for row in rows):
         raise PortError("端口已有其他归属的暂停规则，请先解除")
     if restore:
@@ -257,6 +419,14 @@ def cleanup(port, owner):
     # Caller has stopped the matching proxy first. Any later port claimant uses
     # this same lock before publishing its node metadata.
     with locked():
+        inventory = Inventory()
+        for family in ("white", "pause", "black"):
+            owners, _ = inventory.inspect(port, family)
+            if "!" in owners.values():
+                raise PortError("运行与持久化归属冲突或规则异常，保留待核查")
+        policies = read_policies()
+        if str(port) in policies and policy_owner(policies[str(port)]) == "!":
+            raise PortError("限速归属异常，保留待核查")
         current = policy_owners(port)
         white = f"s5wl_{port}"
         white_file = WHITE / f"{port}.nft"
@@ -357,6 +527,21 @@ def main():
             with locked():
                 if identity_at(args.port, allow_unmanaged=unmanaged) != args.owner:
                     raise PortError("端口对应的节点实例已变更")
+                family = os.environ.get("JIESHU_FAMILY")
+                target = args.owner
+                if family:
+                    owners, data, version = snapshot(args.port, family)
+                    target = os.environ["JIESHU_TARGET"]
+                    if version != os.environ["JIESHU_VERSION"] or target not in (args.owner, "-"):
+                        raise PortError("规则或归属已改变，请重新查询")
+                    if "!" in owners.values():
+                        raise PortError("归属异常，保留待核查")
+                    if family == "black":
+                        selected = os.environ.get("IPS", "").split()
+                        if selected:
+                            owners = {a: owners[a] for ip in selected if (a := ip.removesuffix("/32")) in owners}
+                    if any(("-" if o == "legacy" else o) != target for o in owners.values()):
+                        raise PortError("归属不同，禁止跨归属操作")
                 if args.action == "manage":
                     if not args.command:
                         raise PortError("缺少管理命令")
@@ -364,8 +549,10 @@ def main():
                         lines = run("ss", "-Hltnp", f"sport = :{args.port}").stdout.splitlines()
                         if not lines or any('"3proxy"' not in line or '"sshd"' in line for line in lines):
                             raise PortError("无法确认此端口仅由 SOCKS5 监听，跳过")
-                    env = dict(os.environ)
-                    if unmanaged:
+                    env = dict(os.environ, JIESHU_MANAGED_LOCK="1")
+                    if family == "limit":
+                        env["JIESHU_EXPECT_POLICY"] = json.dumps(data)
+                    if target == UNMANAGED:
                         env.pop("JIESHU_RULE_OWNER", None)
                     else:
                         env["JIESHU_RULE_OWNER"] = args.owner
