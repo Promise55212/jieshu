@@ -23,6 +23,8 @@ MAX_DAYS = 90
 def parse_record(line: str, start: int, end: int):
     # logformat: G%t S5AUDIT %E %C %c %n %R %r %I %O
     fields = line.strip().split()
+    if len(fields) == 11 and re.fullmatch(r"I=[0-9a-f]{32}", fields[-1]):
+        fields = fields[:-1]
     if len(fields) != 10 or fields[1] != MARKER:
         return None
     try:

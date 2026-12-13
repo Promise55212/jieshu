@@ -36,6 +36,7 @@ WG_PORT="${WG_PORT:-$DEFAULT_WG_PORT}"
 WG_ADDR="${WG_ADDR:-$DEFAULT_WG_ADDR}"
 PERSISTENT_KEEPALIVE="${PERSISTENT_KEEPALIVE:-$DEFAULT_PERSISTENT_KEEPALIVE}"
 WAN_IF="${WAN_IF:-}"
+WG_LISTEN_PORT="${WG_LISTEN_PORT:-}"
 
 # 平台兼容策略：只设置最低版本，不限制最高版本，后续 Debian/Ubuntu
 # 发布新版本时无需因 codename 变化而修改脚本。
@@ -58,6 +59,8 @@ FIREWALL_SCRIPT="/usr/local/sbin/wg_exit_firewall.sh"
 FIREWALL_SERVICE="/etc/systemd/system/wg-exit-firewall@.service"
 FIREWALL_TIMER="/etc/systemd/system/wg-exit-firewall@.timer"
 SYSCTL_FILE="/etc/sysctl.d/99-wg-exit.conf"
+RECONCILER="/usr/local/sbin/jieshu-wg"
+MANAGED_STATE="${WG_DIR}/${WG_IF}.jieshu/state.json"
 
 TX_ACTIVE=0
 TX_DIR=""
@@ -201,12 +204,29 @@ need_packages(){
   apt-get update -o Acquire::Retries=3 >/dev/null \
     || fail "apt-get update 失败；请检查 ${OS_PRETTY_NAME} 的软件源"
   apt_install_with_universe_retry \
-    "$wg_package" iproute2 iptables curl ca-certificates procps kmod findutils util-linux coreutils iputils-ping
+    "$wg_package" iproute2 iptables curl ca-certificates procps kmod findutils util-linux coreutils iputils-ping python3
 
   local cmd
-  for cmd in wg wg-quick ip iptables curl sysctl modprobe find flock timeout sha256sum; do
+  for cmd in wg wg-quick ip iptables curl sysctl modprobe find flock timeout sha256sum python3; do
     command -v "$cmd" >/dev/null 2>&1 || fail "依赖安装后仍缺少命令：${cmd}"
   done
+}
+
+install_reconciler(){
+  local source ref
+  source="$(dirname -- "${BASH_SOURCE[0]}")/wg-reconcile.py"
+  if [[ -f "$source" ]] && grep -Fq 'def backfill_command(' "$source"; then
+    cmp -s "$source" "$RECONCILER" && return 0
+    command -v python3 >/dev/null || need_packages
+    python3 "$source" install
+  elif ! "$RECONCILER" backfill-command --help >/dev/null 2>&1; then
+    if ! command -v python3 >/dev/null || ! command -v curl >/dev/null; then
+      need_packages
+    fi
+    ref="${JIESHU_WG_REF:-main}"
+    [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "无效的 WG-NAT 版本"
+    ( d="$(mktemp -d)"; trap 'rm -rf -- "$d"' EXIT; curl -fsSL "https://raw.githubusercontent.com/Promise55212/jieshu/$ref/wg-reconcile.py" -o "$d/wg-reconcile.py"; python3 "$d/wg-reconcile.py" install )
+  fi
 }
 
 require_wireguard_kernel(){
@@ -577,6 +597,14 @@ PrivateKey = ${nat_priv}
 # 规则由幂等 helper 和 watchdog 维护；manager 模式复用当前管理锁，避免 PostUp 自锁。
 PostUp = /usr/local/sbin/wg_exit_firewall.sh --manager %i
 CFG
+  if [[ -n "$WG_LISTEN_PORT" ]]; then
+    validate_uint_range "$WG_LISTEN_PORT" 1 65535 "WG_LISTEN_PORT"
+    printf 'ListenPort = %s\n' "$WG_LISTEN_PORT" >>"$out"
+  elif [[ -f "$CONF_FILE" ]]; then
+    # Legacy refreshes must also preserve an explicitly configured local port.
+    sed -n '/^[[:space:]]*\[Peer\][[:space:]]*$/q; /^[[:space:]]*ListenPort[[:space:]]*=/p' \
+      "$CONF_FILE" >>"$out"
+  fi
 
   if [[ -d "$PEER_DIR" ]]; then
     while IFS= read -r peer; do
@@ -990,18 +1018,30 @@ then
   exit 0
 fi
 
-iptables -w 5 -N "$WG_FWD_CHAIN" 2>/dev/null || true
-iptables -w 5 -F "$WG_FWD_CHAIN"
-iptables -w 5 -A "$WG_FWD_CHAIN" -i "$WG_IF" -o "$WAN_IF" -s "$WG_SOURCE_CIDR" -j ACCEPT
-iptables -w 5 -A "$WG_FWD_CHAIN" -i "$WAN_IF" -o "$WG_IF" -d "$WG_SOURCE_CIDR" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-while iptables -w 5 -D FORWARD -m comment --comment "$OWNER" -j "$WG_FWD_CHAIN" >/dev/null 2>&1; do :; done
-iptables -w 5 -I FORWARD -m comment --comment "$OWNER" -j "$WG_FWD_CHAIN"
-
-iptables -w 5 -t nat -N "$WG_NAT_CHAIN" 2>/dev/null || true
-iptables -w 5 -t nat -F "$WG_NAT_CHAIN"
-iptables -w 5 -t nat -A "$WG_NAT_CHAIN" -s "$WG_SOURCE_CIDR" -o "$WAN_IF" -j MASQUERADE
-while iptables -w 5 -t nat -D POSTROUTING -m comment --comment "$OWNER" -j "$WG_NAT_CHAIN" >/dev/null 2>&1; do :; done
-iptables -w 5 -t nat -I POSTROUTING -m comment --comment "$OWNER" -j "$WG_NAT_CHAIN"
+# Only the owned chains and jumps are touched. A restore COMMIT applies one
+# complete table at a time, avoiding a window with an empty live chain.
+forward_rules="$(iptables -w 5 -S FORWARD)"
+nat_rules="$(iptables -w 5 -t nat -S POSTROUTING)"
+{
+  printf '*filter\n:%s - [0:0]\n' "$WG_FWD_CHAIN"
+  printf -- '-A %s -i %s -o %s -s %s -j ACCEPT\n' "$WG_FWD_CHAIN" "$WG_IF" "$WAN_IF" "$WG_SOURCE_CIDR"
+  printf -- '-A %s -i %s -o %s -d %s -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n' \
+    "$WG_FWD_CHAIN" "$WAN_IF" "$WG_IF" "$WG_SOURCE_CIDR"
+  while IFS= read -r rule; do
+    if [[ "${rule//\"/}" == "-A FORWARD -m comment --comment $OWNER -j $WG_FWD_CHAIN" ]]; then
+      printf -- '-D FORWARD -m comment --comment %s -j %s\n' "$OWNER" "$WG_FWD_CHAIN"
+    fi
+  done <<<"$forward_rules"
+  printf -- '-I FORWARD 1 -m comment --comment %s -j %s\nCOMMIT\n' "$OWNER" "$WG_FWD_CHAIN"
+  printf '*nat\n:%s - [0:0]\n' "$WG_NAT_CHAIN"
+  printf -- '-A %s -s %s -o %s -j MASQUERADE\n' "$WG_NAT_CHAIN" "$WG_SOURCE_CIDR" "$WAN_IF"
+  while IFS= read -r rule; do
+    if [[ "${rule//\"/}" == "-A POSTROUTING -m comment --comment $OWNER -j $WG_NAT_CHAIN" ]]; then
+      printf -- '-D POSTROUTING -m comment --comment %s -j %s\n' "$OWNER" "$WG_NAT_CHAIN"
+    fi
+  done <<<"$nat_rules"
+  printf -- '-I POSTROUTING 1 -m comment --comment %s -j %s\nCOMMIT\n' "$OWNER" "$WG_NAT_CHAIN"
+} | iptables-restore -w 5 --noflush
 
 iptables -w 5 -C FORWARD -m comment --comment "$OWNER" -j "$WG_FWD_CHAIN" >/dev/null
 iptables -w 5 -t nat -C POSTROUTING -m comment --comment "$OWNER" -j "$WG_NAT_CHAIN" >/dev/null
@@ -1117,6 +1157,9 @@ EOF_SYSCTL
   echo "Peer 目录: ${PEER_DIR}"
   show_nat_pub
   echo
+  if [[ "${JIESHU_MENU_WG:-0}" == 1 ]]; then
+    return 0
+  fi
   echo "下一步：为每台 VPS 执行 add（WG 地址自动分配），例如："
   echo "bash $0 add vps-1 1.2.3.4 'VPS_WG_PUBLIC_KEY'"
   echo "bash $0 add vps-2 hk.example.com 'VPS_WG_PUBLIC_KEY'"
@@ -1174,7 +1217,11 @@ cmd_add(){
   echo "VPS Interface Address: ${vps_local_addr}"
   echo
   echo "================ 在 VPS 原样执行下面这一条 ================"
-  printf "/usr/local/sbin/wg_nat_set_peer.sh '%s' '%s'\n" "$nat_pub" "$vps_local_addr"
+  if "$RECONCILER" backfill-command --help >/dev/null 2>&1; then
+    "$RECONCILER" backfill-command "$nat_pub" "$vps_local_addr"
+  else
+    printf "/usr/local/sbin/wg_nat_set_peer.sh '%s' '%s'\n" "$nat_pub" "$vps_local_addr"
+  fi
   echo "==========================================================="
   echo "提示：地址已经自动分配，不需要你手填 10.66.66.X/32。"
 }
@@ -1412,6 +1459,63 @@ main(){
   local cmd="${1:-}"
   validate_runtime_parameters
   require_supported_platform
+  if [[ "$cmd" == init && $# -eq 1 ]]; then
+    install_reconciler
+    if [[ ! -f "$MANAGED_STATE" && -s "$CONF_FILE" && -s "$STATE_FILE" && -x "$FIREWALL_SCRIPT" ]]; then
+      merge_saved_state_if_exists
+      if [[ "$(sed -n 's/^WG_ADDR=//p' "$STATE_FILE")" == "$WG_ADDR" &&
+            "$(sed -n 's/^WAN_IF=//p' "$STATE_FILE")" == "$WAN_IF" &&
+            "$(sed -n 's/^WG_PORT=//p' "$STATE_FILE")" == "$WG_PORT" &&
+            "$(sed -n 's/^PERSISTENT_KEEPALIVE=//p' "$STATE_FILE")" == "$PERSISTENT_KEEPALIVE" &&
+            ( -z "$WG_LISTEN_PORT" || "$(sed -n 's/^[[:space:]]*ListenPort[[:space:]]*=[[:space:]]*//p' "$CONF_FILE")" == "$WG_LISTEN_PORT" ) ]]; then
+        "$RECONCILER" migrate "$WG_IF" exit
+      fi
+    fi
+  fi
+  if [[ -f "$MANAGED_STATE" ]]; then
+    [[ -x "$RECONCILER" ]] || fail "缺少 WG 恢复组件，请从同一版本重新安装 wg-reconcile.py"
+    case "$cmd" in
+      init)
+        [[ $# -eq 1 ]] || fail "用法: bash $0 init"
+        merge_saved_state_if_exists
+        if [[ -n "$WG_LISTEN_PORT" ]]; then
+          [[ "$(sed -n 's/^[[:space:]]*ListenPort[[:space:]]*=[[:space:]]*//p' "$CONF_FILE")" == "$WG_LISTEN_PORT" ]] \
+            || fail "修改本机监听端口需要维护窗口"
+        fi
+        [[ "$(sed -n 's/^WG_ADDR=//p' "$STATE_FILE")" == "$WG_ADDR" &&
+           "$(sed -n 's/^WAN_IF=//p' "$STATE_FILE")" == "$WAN_IF" &&
+           "$(sed -n 's/^WG_PORT=//p' "$STATE_FILE")" == "$WG_PORT" &&
+           "$(sed -n 's/^PERSISTENT_KEEPALIVE=//p' "$STATE_FILE")" == "$PERSISTENT_KEEPALIVE" ]] \
+          || fail "修改共享接口参数前请按维护流程迁移"
+        exec 9>"/run/lock/vr-wg-exit-${WG_IF}.lock"
+        flock -w 30 9 || fail "另一个 ${WG_IF} 管理任务仍在运行"
+        install_firewall_components
+        "$FIREWALL_SCRIPT" --manager "$WG_IF"
+        systemctl start "wg-exit-firewall@${WG_IF}.timer"
+        flock -u 9
+        exec "$RECONCILER" reconcile "$WG_IF"
+        ;;
+      add)
+        case "$#" in
+          4) exec "$RECONCILER" add "$WG_IF" "$2" "$(clean_pubkey "$4")" --endpoint="$3" ;;
+          5) exec "$RECONCILER" add "$WG_IF" "$2" "$(clean_pubkey "$5")" --endpoint="$3" --address="$4" ;;
+          *) fail "用法: bash $0 add <name> <VPS_IP或域名> '<VPS_WG_PUBLIC_KEY>'" ;;
+        esac
+        ;;
+      del)
+        [[ $# -eq 2 ]] || fail "用法: bash $0 del <name>"
+        exec "$RECONCILER" delete "$WG_IF" "$2"
+        ;;
+      list|status)
+        [[ $# -eq 1 ]] || fail "用法: bash $0 $cmd"
+        exec "$RECONCILER" status "$WG_IF"
+        ;;
+      probe-*)
+        [[ $# -eq 2 ]] || fail "用法: bash $0 $cmd <peer_name>"
+        exec "$RECONCILER" probe "$WG_IF" "${cmd#probe-}" "$2"
+        ;;
+    esac
+  fi
   command -v flock >/dev/null 2>&1 || fail "缺少 flock（util-linux）"
   install -d -m 755 /run/lock
   exec 9>"/run/lock/vr-wg-exit-${WG_IF}.lock"
@@ -1425,6 +1529,10 @@ main(){
     init)
       [[ $# -eq 1 ]] || fail "用法: bash $0 init"
       cmd_init
+      if [[ -x "$RECONCILER" ]]; then
+        flock -u 9
+        "$RECONCILER" migrate "$WG_IF" exit
+      fi
       ;;
     add)
       case "$#" in

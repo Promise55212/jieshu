@@ -157,25 +157,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-check_supported_os
-need_basic_tools
-install_defaults
-
-install -d -m 755 /run/lock
-exec 9>/run/lock/vless-reality-bundle-install.lock
-flock -w 300 9 || die "VLESS 安装锁繁忙"
-
-BUNDLE_TX_DIR="$(mktemp -d /root/.vless-bundle-transaction.XXXXXX)"
-for bundle_path in "$BUNDLE_MAIN" "$BUNDLE_AUDIT"; do
-  if [[ -e "$bundle_path" || -L "$bundle_path" ]]; then
-    cp -a -- "$bundle_path" "${BUNDLE_TX_DIR}/$(basename "$bundle_path").old"
-  fi
-done
-BUNDLE_MAIN_TMP="${BUNDLE_TX_DIR}/onekey_reality_ipv4.sh.new"
-BUNDLE_AUDIT_TMP="${BUNDLE_TX_DIR}/vless_temp_audit_ipv4_all.sh.new"
-BUNDLE_TX_ACTIVE=1
-
-cat >"$BUNDLE_MAIN_TMP" <<'__FINAL_MAIN__'
+write_main_installer() {
+cat >"$1" <<'__FINAL_MAIN__'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 umask 077
@@ -410,6 +393,15 @@ load_defaults() {
   . "$DEFAULTS_FILE"
   set +a
 
+  if [[ -n "${1:-}" ]]; then
+    [[ ! -L "$DEFAULTS_FILE" ]] || die "初始化不接受符号链接配置"
+    local configured_domain=""
+    if [[ -n "${PUBLIC_DOMAIN:-}" ]]; then
+      configured_domain="$(normalize_domain "$PUBLIC_DOMAIN")" || die "PUBLIC_DOMAIN 不是有效域名"
+      [[ "$configured_domain" == "$1" ]] || die "已有公网域名，初始化不会覆盖它"
+    fi
+    PUBLIC_DOMAIN="$1"
+  fi
   [[ -n "${PUBLIC_DOMAIN:-}" ]] || die "${DEFAULTS_FILE} 中必须设置 PUBLIC_DOMAIN"
   PUBLIC_DOMAIN="$(normalize_domain "$PUBLIC_DOMAIN")" || die "PUBLIC_DOMAIN 不是有效域名"
 
@@ -569,7 +561,7 @@ xray_release_archive_is_valid() {
 }
 
 prefetch_xray_release() {
-  local version asset release_dir base_url zip_file dgst_file
+  local version asset release_dir base_url zip_file dgst_file http_status
   version="$(xray_resolve_release_version)"
   asset="$(xray_release_asset_name)"
   release_dir="${XRAY_CACHE_DIR}/${version}"
@@ -583,14 +575,17 @@ prefetch_xray_release() {
   else
     rm -f "${zip_file}.tmp" "${dgst_file}.tmp"
     echo "⬇ 下载 Xray-core 官方 Release: ${version}/${asset}"
-    if ! curl4 -L "${base_url}/${asset}" -o "${zip_file}.tmp"; then
+    if ! http_status="$(curl4 -L "${base_url}/${asset}" -o "${zip_file}.tmp" -w '%{http_code}')"; then
       rm -f "${zip_file}.tmp"
-      die "下载 Xray 压缩包失败"
+      if [[ "$http_status" == 404 ]]; then
+        die "Xray 版本 ${version} 不存在或没有发布 ${asset}（HTTP 404）"
+      fi
+      die "下载 Xray ${version} 压缩包失败"
     fi
     echo "⬇ 下载官方校验文件: ${asset}.dgst"
     if ! curl4 -L "${base_url}/${asset}.dgst" -o "${dgst_file}.tmp"; then
       rm -f "${zip_file}.tmp" "${dgst_file}.tmp"
-      die "下载 Xray 校验文件失败"
+      die "下载 Xray ${version} 校验文件失败"
     fi
     # Verify the temporary pair before publishing either cache file.  A bad
     # digest, truncated download, pin mismatch or signal therefore cannot
@@ -1039,7 +1034,19 @@ main() {
   check_supported_os
   acquire_main_lock
   need_basic_tools
-  load_defaults
+  local setup_domain="" setup_version=""
+  if [[ "${1:-}" == "--setup-domain" ]]; then
+    if [[ $# == 4 && "$3" == "--xray-version" && "$4" =~ ^v[0-9][A-Za-z0-9._-]*$ ]]; then
+      setup_version="$4"
+    elif [[ $# != 2 ]]; then
+      die "用法：--setup-domain 公网域名 [--xray-version 已解析版本]"
+    fi
+    setup_domain="$(normalize_domain "$2")" || die "公网域名无效"
+  fi
+  load_defaults "$setup_domain"
+  if [[ -n "$setup_version" ]]; then
+    XRAY_VERSION="$setup_version"
+  fi
   ROTATE_CREDENTIALS="${ROTATE_CREDENTIALS:-0}"
   [[ "$ROTATE_CREDENTIALS" == "0" || "$ROTATE_CREDENTIALS" == "1" ]] \
     || die "ROTATE_CREDENTIALS 只能是 0 或 1"
@@ -1048,6 +1055,17 @@ main() {
   mapfile -t server_ips < <(get_public_ipv4_candidates)
   (( ${#server_ips[@]} > 0 )) || die "无法检测到可用的公网 IPv4（可能被阻断或处于 NAT 后）"
   require_domain_points_here "$PUBLIC_DOMAIN" "${server_ips[@]}"
+  if [[ -n "$setup_domain" ]]; then
+    [[ "$ROTATE_CREDENTIALS" == 0 ]] || die "初始化不能轮换已有凭据"
+    local default_tmp
+    default_tmp="$(mktemp "${DEFAULTS_FILE}.XXXXXX")"
+    if ! { awk '!/^[[:space:]]*PUBLIC_DOMAIN=/' "$DEFAULTS_FILE" &&
+           printf '\nPUBLIC_DOMAIN=%s\n' "$setup_domain"; } > "$default_tmp" ||
+       ! mv -f -- "$default_tmp" "$DEFAULTS_FILE"; then
+      rm -f -- "$default_tmp"
+      die "无法保存公网域名"
+    fi
+  fi
 
   echo "服务器公网 IPv4 候选: ${server_ips[*]}"
   echo "PUBLIC_DOMAIN: ${PUBLIC_DOMAIN}"
@@ -1126,9 +1144,59 @@ main() {
   echo "   临时 IPv6 节点可通过 IP_VERSION=6 创建。"
 }
 
-main "$@"
+if [[ "${1:-}" == "--resolve-xray-version" ]]; then
+  [[ $# == 1 ]] || die "用法：XRAY_VERSION=版本 bash vless.sh --resolve-xray-version"
+  xray_resolve_release_version
+else
+  main "$@"
+fi
 __FINAL_MAIN__
+}
 
+if [[ "${1:-}" == "--resolve-xray-version" ]]; then
+  exec bash <(write_main_installer /dev/stdout) "$@"
+fi
+
+check_supported_os
+need_basic_tools
+install_defaults
+
+PORT_TOOL=/usr/local/lib/jieshu-portstate.py
+PORT_TOOL_HASH="e308ebaa4e977776453f08fd464710e1b46e4a96e8a821420ecca748029e8dce"
+if ! printf '%s  %s\n' "$PORT_TOOL_HASH" "$PORT_TOOL" | sha256sum -c --status; then
+  source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+  install -d -m 0755 /usr/local/lib
+  port_stage="$(mktemp /usr/local/lib/.jieshu-portstate.XXXXXXXX)"
+  if [[ -f "$source_dir/jieshu-portstate.py" ]]; then
+    cp -- "$source_dir/jieshu-portstate.py" "$port_stage"
+  elif ! curl --proto '=https' -fsSL --retry 3 --max-time 30 \
+       https://raw.githubusercontent.com/Promise55212/jieshu/main/jieshu-portstate.py -o "$port_stage"; then
+    rm -f -- "$port_stage"
+    die "无法下载端口管理工具"
+  fi
+  if ! printf '%s  %s\n' "$PORT_TOOL_HASH" "$port_stage" | sha256sum -c --status; then
+    rm -f -- "$port_stage"
+    die "端口管理工具与安装器版本不匹配"
+  fi
+  chmod 0755 "$port_stage"
+  mv -f -- "$port_stage" "$PORT_TOOL"
+fi
+
+install -d -m 755 /run/lock
+exec 9>/run/lock/vless-reality-bundle-install.lock
+flock -w 300 9 || die "VLESS 安装锁繁忙"
+
+BUNDLE_TX_DIR="$(mktemp -d /root/.vless-bundle-transaction.XXXXXX)"
+for bundle_path in "$BUNDLE_MAIN" "$BUNDLE_AUDIT"; do
+  if [[ -e "$bundle_path" || -L "$bundle_path" ]]; then
+    cp -a -- "$bundle_path" "${BUNDLE_TX_DIR}/$(basename "$bundle_path").old"
+  fi
+done
+BUNDLE_MAIN_TMP="${BUNDLE_TX_DIR}/onekey_reality_ipv4.sh.new"
+BUNDLE_AUDIT_TMP="${BUNDLE_TX_DIR}/vless_temp_audit_ipv4_all.sh.new"
+BUNDLE_TX_ACTIVE=1
+
+write_main_installer "$BUNDLE_MAIN_TMP"
 cat >"$BUNDLE_AUDIT_TMP" <<'__FINAL_AUDIT__'
 #!/usr/bin/env bash
 set -Eeuo pipefail
@@ -1284,6 +1352,7 @@ MODULE_TARGETS=(
   /usr/local/lib/vless-reality/watchdog-batch.py
   /usr/local/sbin/iplimit_restore_all.sh
   /usr/local/sbin/pq_add.sh
+  /usr/local/sbin/vless_extend.sh
   /usr/local/sbin/pq_audit.sh
   /usr/local/sbin/pq_del.sh
   /usr/local/sbin/ip_set.sh
@@ -2121,6 +2190,26 @@ vr_write_meta() {
     rm -f "$tmp"
     return 1
   fi
+}
+
+vr_assert_expected_owner() {
+  local meta="$1" current
+  [[ -n "${JIESHU_EXPECT_INSTANCE:-}" ]] || return 0
+  [[ -f "$meta" ]] || vr_die "原节点已不存在"
+  current="$(printf '%s\0%s\0%s' "$(vr_meta_get "$meta" TAG)" \
+       "$(vr_meta_get "$meta" CREATE_EPOCH)" "$(vr_meta_get "$meta" UUID)" | sha256sum)"
+  [[ "${current:0:32}" == "$JIESHU_EXPECT_INSTANCE" ]] || vr_die "原节点已更换，请重新选择"
+}
+
+vr_meta_commit_fields() {
+  local file="$1" item key
+  shift
+  local -A VR_META=()
+  local -a rows=()
+  vr_meta_read "$file" || return 1
+  for item in "$@"; do VR_META["${item%%=*}"]="${item#*=}"; done
+  for key in "${!VR_META[@]}"; do rows+=("$key=${VR_META[$key]}"); done
+  vr_write_meta "$file" "${rows[@]}" && sync -f "$file"
 }
 
 vr_port_is_listening() {
@@ -3418,6 +3507,60 @@ vr_pq_write_meta() {
     "REBUILD_PENDING=${rebuild_pending}"
 }
 
+# Print interval and next deadline; the node's creation time is the schedule anchor.
+vr_pq_cycle() {
+  local created="$1" expire="$2" interval="${3:-0}" next="${4:-0}" now="${5:-$(date +%s)}"
+  if (( expire - created <= 2592000 )); then
+    printf '0 0\n'
+  elif [[ "$interval" == 2592000 && "$next" =~ ^[1-9][0-9]{0,11}$ ]]; then
+    printf '2592000 %s\n' "$next"
+  else
+    (( now >= created )) || return 1
+    printf '2592000 %s\n' "$((created + ((now - created) / 2592000 + 1) * 2592000))"
+  fi
+}
+
+# The temp lock is held by the caller. Replaying a durable deadline never adds
+# another extension. Do not rebuild counters as part of an expiry change.
+vr_pq_complete_renewal() {
+  local meta="$1" next_expire start port tag q pending owner opened=0 interval next schedule
+  next_expire="$(vr_meta_get "$meta" RENEW_EXPIRE_EPOCH)" || return 1
+  [[ -z "$next_expire" || "$next_expire" == 0 ]] && return 0
+  [[ "$next_expire" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
+  port="$(vr_meta_get "$meta" PORT)"
+  tag="$(vr_meta_get "$meta" TAG)"
+  start="$(vr_meta_get "$meta" CREATE_EPOCH)"
+  [[ "$start" =~ ^[1-9][0-9]{0,11}$ && "$port" =~ ^[0-9]{1,5}$ ]] || return 1
+  if [[ "${VR_PQ_LOCK_HELD:-0}" != 1 ]]; then opened=1; vr_pq_lock; fi
+  q="$(vr_quota_meta_file "$port")"
+  local rc=0
+  if [[ -n "$(vr_meta_get "$meta" PQ_LIMIT_BYTES)" ]]; then
+    pending="$(vr_meta_get "$q" REBUILD_PENDING || true)"
+    owner="$(vr_meta_get "$q" OWNER_TAG || true)"
+    if [[ "$owner" != "$tag" || "$pending" == 1 ]]; then
+      rc=1
+    else
+      interval="$(vr_meta_get "$q" RESET_INTERVAL_SECONDS)"
+      next="$(vr_meta_get "$q" NEXT_RESET_EPOCH)"
+      if schedule="$(vr_pq_cycle "$start" "$next_expire" "$interval" "$next")"; then
+        read -r interval next <<<"$schedule"
+        vr_meta_commit_fields "$q" "EXPIRE_EPOCH=$next_expire" "DURATION_SECONDS=$((next_expire-start))" \
+          "RESET_INTERVAL_SECONDS=$interval" "NEXT_RESET_EPOCH=$next" || rc=1
+      else
+        rc=1
+      fi
+    fi
+  elif [[ -e "$q" ]]; then
+    rc=1
+  fi
+  if (( rc == 0 )); then
+    vr_meta_commit_fields "$meta" "EXPIRE_EPOCH=$next_expire" "DURATION_SECONDS=$((next_expire-start))" \
+      RENEW_EXPIRE_EPOCH=0 || rc=1
+  fi
+  if (( opened )); then vr_pq_unlock; fi
+  return "$rc"
+}
+
 vr_pq_add_managed_port() {
   local port="$1" original_bytes="$2" owner_kind="${3:-manual}" owner_tag="${4:-}" duration_seconds="${5:-0}" expire_epoch="${6:-0}"
   [[ "$port" =~ ^[0-9]+$ ]] || vr_die "端口必须为整数"
@@ -3427,18 +3570,37 @@ vr_pq_add_managed_port() {
   vr_pq_lock
   vr_pq_ensure_base || return 1
 
-  local created_epoch interval_seconds next_reset_epoch
+  local created_epoch interval_seconds=0 next_reset_epoch=0 existing_interval existing_next existing_created
+  local cycle_created="" schedule q meta
   created_epoch="$(date +%s)"
-  interval_seconds=0
-  next_reset_epoch=0
-  if [[ "$duration_seconds" =~ ^[0-9]+$ ]] && (( duration_seconds > 2592000 )); then
-    interval_seconds=2592000
-    next_reset_epoch=$((created_epoch + interval_seconds))
+  if [[ "$owner_kind" == temp && -n "$owner_tag" ]]; then
+    meta="$(vr_temp_meta_file "$owner_tag")"
+    vr_pq_complete_renewal "$meta" || return 1
+    created_epoch="$(vr_meta_get "$meta" CREATE_EPOCH)"
+    expire_epoch="$(vr_meta_get "$meta" EXPIRE_EPOCH)"
+    [[ "$created_epoch" =~ ^[1-9][0-9]{0,11}$ && "$expire_epoch" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
+    (( expire_epoch > $(date +%s) && expire_epoch > created_epoch )) || return 1
+    duration_seconds=$((expire_epoch-created_epoch))
+    q="$(vr_quota_meta_file "$port")"
+    if [[ -f "$q" ]]; then
+      [[ "$(vr_meta_get "$q" OWNER_TAG)" == "$owner_tag" && "$(vr_meta_get "$q" REBUILD_PENDING)" != 1 ]] || return 1
+      existing_interval="$(vr_meta_get "$q" RESET_INTERVAL_SECONDS)"
+      existing_next="$(vr_meta_get "$q" NEXT_RESET_EPOCH)"
+      existing_created="$(vr_meta_get "$q" CREATED_EPOCH || true)"
+    fi
+    schedule="$(vr_pq_cycle "$created_epoch" "$expire_epoch" "${existing_interval:-0}" "${existing_next:-0}")" || return 1
+    read -r interval_seconds next_reset_epoch <<<"$schedule"
+    # A retained historical deadline can be aligned to quota creation instead of node creation.
+    if [[ "$interval_seconds" == 2592000 && "$interval_seconds" == "${existing_interval:-0}" \
+          && "$next_reset_epoch" == "${existing_next:-0}" && "${existing_created:-}" =~ ^[1-9][0-9]{0,11}$ ]] \
+      && (( next_reset_epoch > existing_created && (next_reset_epoch-existing_created) % interval_seconds == 0 )); then
+      cycle_created="$existing_created"
+    fi
   fi
 
   (
     trap '' INT TERM HUP
-    vr_pq_write_meta "$port" "$original_bytes" 0 "$original_bytes" "$owner_kind" "$owner_tag" "${duration_seconds:-0}" "${expire_epoch:-0}" "$next_reset_epoch" "$interval_seconds" "$created_epoch" 0 "$created_epoch" 1 \
+    vr_pq_write_meta "$port" "$original_bytes" 0 "$original_bytes" "$owner_kind" "$owner_tag" "${duration_seconds:-0}" "${expire_epoch:-0}" "$next_reset_epoch" "$interval_seconds" "${cycle_created:-$created_epoch}" 0 "$created_epoch" 1 \
       && vr_pq_rebuild_port "$port" "$original_bytes" \
       && vr_meta_upsert "$(vr_quota_meta_file "$port")" REBUILD_PENDING 0
   ) || return 1
@@ -3548,6 +3710,11 @@ vr_pq_reset_due_one() {
   original="$(vr_meta_get "$meta" ORIGINAL_LIMIT_BYTES || true)"
   owner_kind="$(vr_meta_get "$meta" OWNER_KIND || true)"
   owner_tag="$(vr_meta_get "$meta" OWNER_TAG || true)"
+  local renewal
+  if [[ "$owner_kind" == temp && -n "$owner_tag" ]]; then
+    renewal="$(vr_meta_get "$(vr_temp_meta_file "$owner_tag")" RENEW_EXPIRE_EPOCH || true)"
+    [[ -z "$renewal" || "$renewal" == 0 ]] || return 0
+  fi
   duration_seconds="$(vr_meta_get "$meta" DURATION_SECONDS || true)"
   expire_epoch="$(vr_meta_get "$meta" EXPIRE_EPOCH || true)"
   interval_seconds="$(vr_meta_get "$meta" RESET_INTERVAL_SECONDS || true)"
@@ -3984,6 +4151,7 @@ vr_ensure_runtime_dirs
 vr_acquire_lock_fd 7 "${VR_LOCK_DIR}/temp.lock" 120 "temp 锁繁忙"
 export VR_TEMP_LOCK_HELD=1
 TEMP_META="$(vr_temp_meta_by_port "$PORT")"
+vr_assert_expected_owner "$TEMP_META"
 TEMP_TAG=""
 if [[ -n "$TEMP_META" ]]; then
   TEMP_TAG="$(vr_meta_get "$TEMP_META" TAG)"
@@ -3992,8 +4160,8 @@ fi
 (
   trap '' INT TERM HUP
   if [[ -n "$TEMP_META" ]]; then
-    # 手工改配额仍绑定临时节点以便到期清理，但不自动开启 30 天重置。
-    vr_pq_add_managed_port "$PORT" "$BYTES" temp "$TEMP_TAG" 0 0
+    # 临时节点总配额使用原创建时间和有效期确定重置计划。
+    vr_pq_add_managed_port "$PORT" "$BYTES" temp "$TEMP_TAG" || exit 1
     vr_meta_upsert "$TEMP_META" PQ_LIMIT_BYTES "$BYTES"
     vr_meta_upsert "$TEMP_META" PQ_GIB "$GIB"
   else
@@ -4001,12 +4169,61 @@ fi
   fi
 )
 if [[ -n "$TEMP_TAG" ]]; then
-  echo "✅ 已为临时节点 ${TEMP_TAG}（端口 ${PORT}）手工设置总配额 $(vr_human_bytes "$BYTES")；不启用 30 天自动重置"
+  echo "✅ 已为临时节点 ${TEMP_TAG}（端口 ${PORT}）手工设置总配额 $(vr_human_bytes "$BYTES")；按原节点周期执行自动重置"
 else
   echo "✅ 已为端口 ${PORT} 设置总配额 $(vr_human_bytes "$BYTES")"
 fi
 __VR_FILE_15__
 chmod 755 '/usr/local/sbin/pq_add.sh'
+
+cat >'/usr/local/sbin/vless_extend.sh' <<'__VR_EXTEND__'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+source /usr/local/lib/vless-reality/common.sh
+source /usr/local/lib/vless-reality/quota-lib.sh
+[[ $# == 3 && "$3" == --confirm ]] || vr_die "用法: vless_extend.sh 端口 增加秒数 --confirm（运行中的节点会短暂重启）"
+PORT="$1"
+SECONDS_ADD="$2"
+[[ "$PORT" =~ ^[1-9][0-9]{0,4}$ && "$SECONDS_ADD" =~ ^[1-9][0-9]{0,9}$ ]] || vr_die "端口或增加秒数无效"
+(( PORT <= 65535 && SECONDS_ADD <= 2147483647 )) || vr_die "参数超出范围"
+vr_acquire_lock_fd 7 "${VR_LOCK_DIR}/temp.lock" 120 "节点锁繁忙"
+export VR_TEMP_LOCK_HELD=1
+meta="$(vr_temp_meta_by_port "$PORT")"
+[[ -n "$meta" ]] || vr_die "未找到临时节点"
+vr_assert_expected_owner "$meta"
+[[ "$(vr_meta_get "$meta" DELETE_PENDING)" != 1 ]] || vr_die "节点正在删除"
+tag="$(vr_meta_get "$meta" TAG)"
+old="$(vr_meta_get "$meta" EXPIRE_EPOCH)"
+start="$(vr_meta_get "$meta" CREATE_EPOCH)"
+pending="$(vr_meta_get "$meta" RENEW_EXPIRE_EPOCH)"
+grace="$(vr_meta_get "$meta" WATCHDOG_GRACE_START_EPOCH)"
+[[ "$old" =~ ^[1-9][0-9]{0,11}$ && "$start" =~ ^[1-9][0-9]{0,11}$ ]] || vr_die "节点时限字段异常"
+now="$(date +%s)"
+if [[ "$grace" =~ ^[1-9][0-9]{0,11}$ ]] && (( now-grace >= 259200 )); then
+  vr_die "节点已超过 WG 故障宽限期"
+fi
+if [[ -z "$pending" || "$pending" == 0 ]]; then
+  (( old > now && start <= now && old+SECONDS_ADD-start <= 2147483647 )) || vr_die "节点已到期或累计时长超出范围"
+  vr_pq_lock
+  q="$(vr_quota_meta_file "$PORT")"
+  if [[ -n "$(vr_meta_get "$meta" PQ_LIMIT_BYTES)" ]]; then
+    [[ "$(vr_meta_get "$q" OWNER_TAG || true)" == "$tag" &&
+       "$(vr_meta_get "$q" REBUILD_PENDING || true)" != 1 ]] || vr_die "配额归属不明确或处于恢复中"
+  else
+    [[ ! -e "$q" ]] || vr_die "存在无法归属的配额文件"
+  fi
+  vr_meta_commit_fields "$meta" "RENEW_EXPIRE_EPOCH=$((old+SECONDS_ADD))"
+  vr_pq_complete_renewal "$meta" || vr_die "续期已记录，等待恢复"
+  vr_pq_unlock
+else
+  vr_pq_complete_renewal "$meta" || vr_die "上次续期仍待恢复"
+fi
+if [[ -z "$grace" || "$grace" == 0 ]] && systemctl is-active --quiet "${tag}.service"; then
+  systemctl restart "${tag}.service" || vr_die "新期限已提交，节点启动失败，由看门狗继续恢复"
+fi
+printf '续期完成，到期（北京时间）：%s\n' "$(vr_beijing_time "$(vr_meta_get "$meta" EXPIRE_EPOCH)")"
+__VR_EXTEND__
+chmod 755 '/usr/local/sbin/vless_extend.sh'
 
 cat >'/usr/local/sbin/pq_audit.sh' <<'__VR_FILE_16__'
 #!/usr/bin/env bash
@@ -4080,6 +4297,7 @@ vr_ensure_runtime_dirs
 vr_acquire_lock_fd 7 "${VR_LOCK_DIR}/temp.lock" 120 "temp 锁繁忙"
 export VR_TEMP_LOCK_HELD=1
 TEMP_META="$(vr_temp_meta_by_port "$PORT")"
+vr_assert_expected_owner "$TEMP_META"
 TEMP_TAG=""
 OLD_PQ_GIB=""
 OLD_PQ_LIMIT_BYTES=""
@@ -4146,6 +4364,7 @@ if [[ -f "$META" ]]; then
 fi
 
 TEMP_META="$(vr_temp_meta_by_port "$PORT")"
+vr_assert_expected_owner "$TEMP_META"
 if [[ -n "$TEMP_META" ]]; then
   OWNER_KIND="temp"
   OWNER_TAG="$(vr_meta_get "$TEMP_META" TAG)"
@@ -4188,6 +4407,7 @@ vr_ensure_runtime_dirs
 vr_acquire_lock_fd 7 "${VR_LOCK_DIR}/temp.lock" 120 "temp 锁繁忙"
 export VR_TEMP_LOCK_HELD=1
 TEMP_META="$(vr_temp_meta_by_port "$PORT")"
+vr_assert_expected_owner "$TEMP_META"
 IP_VERSION=""
 OLD_IP_LIMIT=""
 if [[ -n "$TEMP_META" ]]; then
@@ -4522,6 +4742,7 @@ vr_pq_lock
 vr_il_lock
 
 PORT="$(vr_temp_port_from_any "$TAG" 2>/dev/null || true)"
+vr_assert_expected_owner "$META"
 cleanup_rc=0
 
 if (( FROM_STOP_POST == 1 )) && [[ "$FORCE" != "1" ]] && [[ "$PORT" =~ ^[0-9]+$ ]]; then
@@ -4529,6 +4750,7 @@ if (( FROM_STOP_POST == 1 )) && [[ "$FORCE" != "1" ]] && [[ "$PORT" =~ ^[0-9]+$ 
 fi
 
 if [[ "$FORCE" != "1" && -f "$META" ]]; then
+  vr_pq_complete_renewal "$META" || exit 1
   EXPIRE_EPOCH="$(vr_meta_get "$META" EXPIRE_EPOCH || true)"
   if [[ "$EXPIRE_EPOCH" =~ ^[0-9]+$ ]]; then
     NOW="$(date +%s)"
@@ -4536,6 +4758,13 @@ if [[ "$FORCE" != "1" && -f "$META" ]]; then
       exit 0
     fi
   fi
+fi
+
+if [[ -f "$META" && "$(vr_meta_get "$META" DELETE_PENDING)" != 1 ]]; then
+  (
+    flock -w 10 6 || exit 1
+    vr_meta_commit_fields "$META" DELETE_PENDING=1
+  ) 6>/run/lock/jieshu-ports.lock || exit 1
 fi
 
 if systemctl list-unit-files "$UNIT_NAME" >/dev/null 2>&1 || [[ -f "$UNIT_FILE" ]]; then
@@ -4565,9 +4794,14 @@ if systemctl list-unit-files "$UNIT_NAME" >/dev/null 2>&1 || [[ -f "$UNIT_FILE" 
   systemctl disable "$UNIT_NAME" >/dev/null 2>&1 || true
   systemctl reset-failed "$UNIT_NAME" >/dev/null 2>&1 || true
 fi
-if [[ "$PORT" =~ ^[0-9]+$ ]] && vr_port_is_listening "$PORT"; then
+if [[ "$PORT" =~ ^[0-9]+$ ]] && { ! ss -ltnH >/dev/null || vr_port_is_listening "$PORT"; }; then
   echo "⚠️  ${TAG} 的端口 ${PORT} 仍在监听；拒绝撤销 nftables 防护" >&2
   exit 1
+fi
+
+if [[ "$PORT" =~ ^[0-9]+$ && -f "$META" && -x /usr/local/lib/jieshu-portstate.py ]]; then
+  owner="$(printf '%s\0%s\0%s' "$TAG" "$(vr_meta_get "$META" CREATE_EPOCH)" "$(vr_meta_get "$META" UUID)" | sha256sum)"
+  /usr/local/lib/jieshu-portstate.py cleanup "$PORT" "${owner:0:32}" || exit 1
 fi
 
 if [[ "$PORT" =~ ^[0-9]+$ ]]; then
@@ -4577,14 +4811,14 @@ if [[ "$PORT" =~ ^[0-9]+$ ]]; then
   vr_il_delete_managed_port "$PORT" || cleanup_rc=1
 fi
 
-rm -f "$CFG" "$UNIT_FILE" "$URL_FILE"
+rm -f "$CFG" "$UNIT_FILE" "$URL_FILE" "${VR_LOCK_DIR}/${TAG}.nat-dns.json"
+/usr/local/sbin/vless_temp_sub.sh >/dev/null 2>&1 || cleanup_rc=1
+systemctl daemon-reload >/dev/null 2>&1 || cleanup_rc=1
 if (( cleanup_rc == 0 )); then
   rm -f "$META"
 else
-  echo "⚠️  ${TAG} 的 nftables 清理未完成，保留 meta 供 GC/watchdog 重试" >&2
+  echo "⚠️  ${TAG} 存在待清理对象，保留 meta 供 GC/watchdog 重试" >&2
 fi
-/usr/local/sbin/vless_temp_sub.sh >/dev/null 2>&1 || cleanup_rc=1
-systemctl daemon-reload >/dev/null 2>&1 || true
 exit "$cleanup_rc"
 __VR_FILE_22__
 chmod 755 '/usr/local/sbin/vless_cleanup_one.sh'
@@ -4622,6 +4856,7 @@ trap 'echo "❌ ${BASH_SOURCE[0]}:${LINENO}: ${BASH_COMMAND}" >&2' ERR
 
 # shellcheck disable=SC1091
 source /usr/local/lib/vless-reality/common.sh
+source /usr/local/lib/vless-reality/quota-lib.sh
 
 vr_ensure_runtime_dirs
 if [[ "${VR_TEMP_LOCK_HELD:-0}" != "1" ]]; then
@@ -4640,12 +4875,13 @@ NOW="$(date +%s)"
 rc=0
 for meta in "$VR_TEMP_STATE_DIR"/*.env; do
   [[ -f "$meta" ]] || continue
+  vr_pq_complete_renewal "$meta" || { rc=1; continue; }
   TAG="$(vr_meta_get "$meta" TAG || true)"
   EXPIRE_EPOCH="$(vr_meta_get "$meta" EXPIRE_EPOCH || true)"
   vr_is_valid_temp_tag "$TAG" || { rc=1; continue; }
   [[ "$TAG" == "$(basename "$meta" .env)" ]] || { rc=1; continue; }
   [[ "$EXPIRE_EPOCH" =~ ^[0-9]+$ ]] || continue
-  if (( EXPIRE_EPOCH <= NOW )); then
+  if [[ "$(vr_meta_get "$meta" DELETE_PENDING)" == 1 ]] || (( EXPIRE_EPOCH <= NOW )); then
     FORCE=1 VR_TEMP_LOCK_HELD=1 /usr/local/sbin/vless_cleanup_one.sh "$TAG" || rc=1
   fi
 done
@@ -4840,9 +5076,20 @@ ATTEMPT=0
 while (( ATTEMPT < MAX_START_RETRIES )); do
   ATTEMPT=$((ATTEMPT + 1))
 
+  exec 6>/run/lock/jieshu-ports.lock
+  flock -w 15 6 || vr_die "端口管理锁繁忙"
+  blocked_ports="$(/usr/local/lib/jieshu-portstate.py blocked)" || vr_die "无法核对端口状态"
+  if [[ "$PORT_START" == "$PORT_END" ]]; then
+    /usr/local/lib/jieshu-portstate.py check "$PORT_START" || vr_die "指定端口无法使用"
+    blocked_ports="$(printf '%s\n' "$blocked_ports" | awk -v p="$PORT_START" '$0 != p')"
+  fi
   mapfile -t USED_PORTS < <(collect_used_ports | awk '/^[0-9]+$/ {print}' | sort -n -u)
   declare -A USED=()
   for p in "${USED_PORTS[@]}"; do USED["$p"]=1; done
+  while IFS= read -r blocked; do
+    [[ "$blocked" =~ ^[0-9]+$ ]] && USED["$blocked"]=1
+  done <<< "$blocked_ports"
+
   for p in "${!FAILED_PORTS[@]}"; do USED["$p"]=1; done
 
   PORT=""
@@ -4889,6 +5136,7 @@ while (( ATTEMPT < MAX_START_RETRIES )); do
     "PQ_LIMIT_BYTES=${PQ_LIMIT_BYTES}" \
     "IP_LIMIT=${IP_LIMIT}" \
     "IP_STICKY_SECONDS=${IP_STICKY_SECONDS}"
+  flock -u 6
 
   cat >"$UNIT_FILE" <<UNIT
 [Unit]
@@ -5415,6 +5663,23 @@ wd_protection_healthy() {
   fi
 }
 
+declare -A WD_TUNNEL_HEALTH=()
+wd_managed_tunnel_healthy() {
+  local wg_if="$1" mark="$2" table="$3" priority="$4" max_age="$5" tunnel
+  [[ "$wg_if" =~ ^[A-Za-z0-9_.-]{1,15}$ && "$wg_if" != "." && "$wg_if" != ".." &&
+     "$mark" =~ ^[0-9]+$ && "$table" =~ ^[0-9]+$ && "$priority" =~ ^[0-9]+$ &&
+     "$max_age" =~ ^[0-9]+$ ]] || return 1
+  tunnel="${wg_if}:${mark}:${table}:${priority}:${max_age}"
+  if [[ ! -v 'WD_TUNNEL_HEALTH[$tunnel]' ]]; then
+    if timeout 18 /usr/local/sbin/jieshu-wg ready "$wg_if" "$mark" "$table" "$priority" "$max_age"; then
+      WD_TUNNEL_HEALTH[$tunnel]=1
+    else
+      WD_TUNNEL_HEALTH[$tunnel]=0
+    fi
+  fi
+  [[ "${WD_TUNNEL_HEALTH[$tunnel]}" == 1 ]]
+}
+
 wd_node_healthy() {
   local tag="$1" port="$2" meta="$3" landing="$4"
   local wg_if mark handshake_max hs route_result
@@ -5428,6 +5693,12 @@ wd_node_healthy() {
     handshake_max="${VR_META[HANDSHAKE_MAX]:-}"
     handshake_max="${handshake_max:-180}"
     [[ -n "$wg_if" && "$mark" =~ ^[0-9]+$ && "$handshake_max" =~ ^[0-9]+$ ]] || return 1
+    if [[ "$wg_if" =~ ^[A-Za-z0-9_.-]{1,15}$ &&
+          -f "/etc/wireguard/${wg_if}.jieshu/state.json" ]]; then
+      wd_managed_tunnel_healthy "$wg_if" "$mark" "${VR_META[TABLE_ID]:-}" \
+        "${VR_META[RULE_PRIORITY]:-}" "$handshake_max"
+      return
+    fi
     systemctl is-active --quiet "wg-quick@${wg_if}.service" || return 1
     route_result="$(ip route get 1.1.1.1 mark "$mark" 2>/dev/null || true)"
     grep -qE "\bdev ${wg_if}\b" <<<"$route_result" || return 1
@@ -5520,6 +5791,12 @@ for meta in "$VR_TEMP_STATE_DIR"/*.env; do
     continue
   fi
 
+  if [[ "$(vr_meta_get "$meta" DELETE_PENDING)" == 1 ]]; then
+    FORCE=1 VR_TEMP_LOCK_HELD=1 /usr/local/sbin/vless_cleanup_one.sh "$tag" || rc=1
+    continue
+  fi
+  if ! vr_pq_complete_renewal "$meta"; then rc=1; continue; fi
+  expire="$(vr_meta_get "$meta" EXPIRE_EPOCH)"
   if (( expire <= now )); then
     FORCE=1 VR_TEMP_LOCK_HELD=1 /usr/local/sbin/vless_cleanup_one.sh "$tag" || rc=1
     continue
@@ -5567,6 +5844,25 @@ for meta in "$VR_TEMP_STATE_DIR"/*.env; do
   fi
 
   landing="$(vr_meta_get "$meta" LANDING 2>/dev/null || true)"
+  wg_if="${VR_META[WG_IF]:-}"
+  if [[ "$landing" == "nat" && "$wg_if" =~ ^[A-Za-z0-9_.-]{1,15}$ &&
+        -f "/etc/wireguard/${wg_if}.jieshu/state.json" ]] &&
+    ! wd_managed_tunnel_healthy "$wg_if" "${VR_META[MARK]:-}" "${VR_META[TABLE_ID]:-}" \
+      "${VR_META[RULE_PRIORITY]:-}" "${VR_META[HANDSHAKE_MAX]:-180}"; then
+    # All nodes using this tuple would fail the same start gate. Preserve the
+    # per-node failure, grace and cleanup policy without repeatedly starting Xray.
+    if systemctl is-active --quiet "${tag}.service"; then
+      if [[ -n "$pq_limit" ]]; then
+        vr_pq_lock
+        vr_pq_save_one "$(vr_quota_meta_file "$port")" >/dev/null 2>&1 || true
+        vr_pq_unlock
+      fi
+      wd_batch_invalidate
+      stop_temp_listener_failclosed "$tag" || true
+    fi
+    wd_record_failed_recovery "$meta" "$tag" "shared_tunnel_unavailable"
+    continue
+  fi
   if wd_node_healthy "$tag" "$port" "$meta" "$landing"; then
     # Stale grace markers must also be cleared, even if failures was reset.
     if [[ "$(vr_meta_get "$meta" WATCHDOG_FAILURES 2>/dev/null || true)" != "0" \
@@ -5652,6 +5948,7 @@ else
     || vr_die "端口 ${PORT} 的协议族隔离未就绪，等待 watchdog 修复"
 fi
 
+[[ "$(vr_meta_get "$META" DELETE_PENDING)" != 1 ]] || exit 0
 EXPIRE_EPOCH="$(vr_meta_get "$META" EXPIRE_EPOCH || true)"
 [[ "$EXPIRE_EPOCH" =~ ^[0-9]+$ ]] || vr_die "bad EXPIRE_EPOCH in ${META}"
 
@@ -5662,6 +5959,20 @@ if (( REMAIN <= 0 )); then
   exit 0
 fi
 
+if [[ "$(vr_meta_get "$META" LANDING 2>/dev/null || true)" == "nat" ]]; then
+  WG_IF="$(vr_meta_get "$META" WG_IF)"
+  if [[ "$WG_IF" =~ ^[A-Za-z0-9_.-]{1,15}$ &&
+        -f "/etc/wireguard/${WG_IF}.jieshu/state.json" ]]; then
+    MARK="$(vr_meta_get "$META" MARK)"
+    RUNTIME_CFG="${VR_LOCK_DIR}/${TAG}.nat-dns.json"
+    /usr/local/sbin/jieshu-wg proxy-config "$CFG" "$RUNTIME_CFG" "$MARK"
+    CFG="$RUNTIME_CFG"
+  fi
+fi
+if [[ -f "/var/lib/jieshu/node-pauses/$PORT" ]]; then
+  owner="$(printf '%s\0%s\0%s' "$TAG" "$(vr_meta_get "$META" CREATE_EPOCH)" "$(vr_meta_get "$META" UUID)" | sha256sum)"
+  /usr/local/lib/jieshu-portstate.py restore-pause "$PORT" "${owner:0:32}"
+fi
 exec timeout --foreground "$REMAIN" "$XRAY_BIN" run -config "$CFG"
 __VR_FILE_27__
 chmod 755 '/usr/local/sbin/vless_run_temp.sh'
@@ -5753,7 +6064,7 @@ for generated_script in \
   /usr/local/lib/vless-reality/iplimit-lib.sh \
   /usr/local/lib/vless-reality/quota-lib.sh \
   /usr/local/sbin/iplimit_restore_all.sh \
-  /usr/local/sbin/pq_add.sh /usr/local/sbin/pq_audit.sh /usr/local/sbin/pq_del.sh \
+  /usr/local/sbin/pq_add.sh /usr/local/sbin/pq_audit.sh /usr/local/sbin/pq_del.sh /usr/local/sbin/vless_extend.sh \
   /usr/local/sbin/ip_set.sh /usr/local/sbin/ip_del.sh \
   /usr/local/sbin/pq_reset_due.sh /usr/local/sbin/pq_restore_all.sh /usr/local/sbin/pq_save_state.sh \
   /usr/local/sbin/vless_audit.sh /usr/local/sbin/vless_cleanup_one.sh \
@@ -5834,6 +6145,10 @@ trap 'exit 129' HUP
 bash "$BUNDLE_AUDIT"
 BUNDLE_TX_ACTIVE=0
 rm -rf -- "$BUNDLE_TX_DIR"
+
+if [[ "${JIESHU_MENU_INSTALL:-0}" == 1 ]]; then
+  exit 0
+fi
 
 cat <<'DONE'
 ============================================================

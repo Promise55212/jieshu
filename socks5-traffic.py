@@ -88,18 +88,24 @@ def reconcile(current,selected,snapshot,counts):
     return commands
 
 
+def accounting_day(today, days):
+    # Keep the latest day already recorded when the wall clock moves backwards.
+    return max(today, dt.date.fromisoformat(max(days, default=today.isoformat())))
+
+
 def collect():
     now=dt.datetime.now(TZ);today=now.date();current=active_nodes(int(now.timestamp()))
     path=STATE/'traffic'/'daily.json'
     history=load(path,default={'version':1,'users':{}})
     if history.get('version')!=1 or not isinstance(history.get('users'),dict):raise Fail('不支持的日流量记录版本')
     old=json.dumps(history,sort_keys=True)
-    earliest=(today-dt.timedelta(days=29)).isoformat()
     for tag in list(history['users']):
         record=history['users'][tag]
         if tag not in current or record.get('key')!=current[tag]['key']:
             del history['users'][tag];continue
-        record['days']={day:v for day,v in record.get('days',{}).items() if earliest<=day<=today.isoformat()}
+        days = record.get('days', {})
+        earliest = (accounting_day(today, days) - dt.timedelta(days=29)).isoformat()
+        record['days'] = {day: value for day, value in days.items() if earliest <= day}
     if old!=json.dumps(history,sort_keys=True):atomic_json(path,history)
     snapshot=nft_snapshot();counts=counters(snapshot)
     selected={}
@@ -110,7 +116,8 @@ def collect():
             selected[tag,direction]=previous if previous in names else (names[0] if names else None)
     for tag,n in current.items():
         record=history['users'].setdefault(tag,{**n,'days':{},'last':{}})
-        day=record['days'].setdefault(today.isoformat(),{'upload':0,'download':0})
+        date = accounting_day(today, record['days']).isoformat()
+        day = record['days'].setdefault(date, {'upload': 0, 'download': 0})
         for direction,key in (('u','upload'),('d','download')):
             name=selected[tag,direction]
             if name is None:continue

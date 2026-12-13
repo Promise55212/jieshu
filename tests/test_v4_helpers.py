@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Mock tests of Python modules embedded in the actual V4 installer."""
 import importlib.util
+import io
+import json
 from pathlib import Path
 import re
+import runpy
 import tempfile
+from contextlib import redirect_stdout
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 INSTALLER = Path(__file__).resolve().parents[1] / 'vless.sh'
 
@@ -71,6 +76,56 @@ class V4HelperTests(unittest.TestCase):
             self.q.state(self.port, 100, 0, snap)
         with self.assertRaises(ValueError):
             self.q.uint(True)
+
+    def test_menu_distinguishes_saved_exhaustion_from_missing_drop_rule(self):
+        views = runpy.run_path(str(INSTALLER.with_name('jieshu-views.py')))
+        menu = runpy.run_path(str(INSTALLER.with_name('jieshu-menu.py')))
+        total = 50 * 1024**3
+        quota = dict(ORIGINAL_LIMIT_BYTES=str(total), SAVED_USED_BYTES=str(total), LIMIT_BYTES='0')
+        records = [('node-' + p, False, p, {'LANDING': 'nat', 'EXPIRE_EPOCH': '1900000000'}, quota)
+                   for p in ('40021', '40022')]
+        table = dict(family='inet', table='vr_pq')
+        rules = [dict(table=dict(family='inet', name='vr_pq'))]
+        for chain in ('pq_input', 'pq_output'):
+            rules.append(dict(chain=dict(table, name=chain)))
+        for p, direction, chain in (('40021', 'in', 'pq_input'), ('40021', 'out', 'pq_output'),
+                                    ('40022', 'in', 'pq_input')):
+            rules.append(dict(rule=dict(table, chain=chain, comment=f'vr-pq-drop-{direction}-{p}')))
+        rules += [dict(rule=dict(table='vr_iplimit', comment=f'vr-il-family-{p}')) for _, _, p, _, _ in records]
+        native_ports = []
+
+        def run(command, *args, **kwargs):
+            if command == 'nft':
+                return json.dumps({'nftables': rules})
+            if command == 'systemctl':
+                return '\n'.join(f'{tag}.service loaded active running' for tag, *_ in records)
+            if command == 'ss':
+                return '\n'.join(f'LISTEN 0 4096 0.0.0.0:{p} 0.0.0.0:*' for _, _, p, _, _ in records)
+            if command == 'bash':
+                self.assertIn('vr_pq_snapshot "$1"', args[1])
+                p = args[-1]
+                native_ports.append(p)
+                state = {'40021': 'exhausted', '40022': 'stale'}[p]
+                return SimpleNamespace(stdout=f'{state}|{total}|{total}|0\n', returncode=0)
+            self.fail(f'unexpected query: {command}')
+
+        api = SimpleNamespace(run=run, installed=lambda name: name == 'vless', fields=lambda _: {}, Failure=RuntimeError)
+        with patch.dict(views['snapshot'].__globals__, {'VLESS_QUERY': self.root / 'quota-query.py',
+                                                        'vless_records': lambda _: records}), \
+                patch.object(views['time'], 'time', return_value=1800000000):
+            now, nodes = views['snapshot'](api, check_wg=False)
+        self.assertEqual(native_ports, ['40021', '40022'])
+        exhausted, broken = nodes
+        self.assertEqual((exhausted['used'], exhausted['left'], exhausted['guard']), (total, 0, '正常'))
+        self.assertEqual((broken['used'], broken['left'], broken['guard']), (None, None, '防护异常'))
+        output = io.StringIO()
+        draw = Mock()
+        with redirect_stdout(output), patch('builtins.input', side_effect=['f', '3', 'f', '4', '0']):
+            views['render']([exhausted])
+            menu['overview'](api, None, dict(views, snapshot=lambda _: (now, nodes), render=draw))
+        for value in ('用尽', '50.00 GiB', '0 B', '100.00%'):
+            self.assertIn(value, output.getvalue())
+        self.assertEqual([call.args[0] for call in draw.call_args_list], [nodes, [exhausted], [broken]])
 
     def test_batch_requires_matching_ip_guards(self):
         qdir, idir = self.root / 'quota', self.root / 'iplimit'

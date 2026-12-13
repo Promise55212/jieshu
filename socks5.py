@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import secrets
 import shutil
 import socket
@@ -104,6 +105,13 @@ def nodes():
     if len(set(ports))!=len(ports): raise Fail('节点使用相同监听端口，拒绝管理')
     return result
 
+def assert_selected_node(n):
+    expected = os.getenv("JIESHU_EXPECT_INSTANCE")
+    if expected and n["instance"] != expected:
+        raise Fail("原节点已更换，请重新选择")
+    return n
+
+
 def resolve_node(reference):
     """Public CLI accepts a managed local port or the legacy node ID.
 
@@ -117,8 +125,8 @@ def resolve_node(reference):
         if nodefile(reference).exists() and (not matches or matches[0]['id']!=reference):
             raise Fail(f'{reference} 同时可能是账号 ID 与端口；请使用非数字的账号 ID')
         if not matches:raise Fail(f'未找到本机 SOCKS5 监听端口 {port} 对应的账号；运行 socks5 list 查看端口')
-        return matches[0]
-    return node(reference)
+        return assert_selected_node(matches[0])
+    return assert_selected_node(node(reference))
 
 
 @contextlib.contextmanager
@@ -592,6 +600,41 @@ def save_quota(n):
         ensure_block(n); raise
     n['pending']=False; atomic_json(nodefile(n['id']),n)
 
+def quota_deadline(created, expires, current=0, now=None):
+    if expires - created <= D30:
+        return 0
+    if current:
+        return current
+    now = int(time.time()) if now is None else now
+    return created + max(1, (now - created) // D30 + 1) * D30
+
+
+def update_expiry(n, seconds):
+    now = int(time.time())
+    if n["expires"] <= now or n["phase"] != "active":
+        raise Fail("节点已到期或正在处理，无法续期")
+    if n.get("pending") or n.get("pending_ip"):
+        raise Fail("节点有待恢复的防护事务，请先恢复")
+    expires = n["expires"] + seconds
+    duration = expires - n["created"]
+    if not 0 < duration <= 2147483647:
+        raise Fail("累计有效期超出范围")
+    active = systemctl("is-active", "--quiet", service(n), required=False) is not None
+    if active and not ready(n):
+        raise Fail("运行中的节点防护异常，拒绝重启")
+    if n["quota"] is not None:
+        n["quota"]["reset_at"] = quota_deadline(n["created"], expires, n["quota"].get("reset_at") or 0, now)
+    n.update(expires=expires, seconds=duration)
+    atomic_json(nodefile(n["id"]), n)
+    if active:
+        # stop-post takes the manager lock non-blocking, and run reads the new deadline.
+        try:
+            systemctl("restart", service(n))
+        except Fail as error:
+            raise Fail("续期已提交，服务重启未完成，原看门狗将继续恢复。") from error
+    print("续期完成，新到期（北京时间）:", dt.datetime.fromtimestamp(expires, dt.timezone(dt.timedelta(hours=8))))
+
+
 def quota_reset(n,now=None):
     now=int(time.time()) if now is None else now
     q=n['quota']
@@ -615,7 +658,11 @@ def proxy_config(n,s,*,access_log=True):
         # 3proxy writes to stdout; systemd journal owns access history.
         # %t epoch | marker | error | client IP/port | hostname | target IP/port | bytes
         # '- +_' sanitizes user-supplied spaces as recommended by 3proxy docs.
-        lines.extend(['log', 'logformat "- +_G%t S5AUDIT %E %C %c %n %R %r %I %O"'])
+        label = n.get("instance") if n.get("instance_audit") else None
+        if label and not re.fullmatch(r"[0-9a-f]{32}",label):
+            raise Fail("访问日志实例标识无效")
+        suffix = f" I={label}" if label else ""
+        lines.extend(["log", f'logformat "- +_G%t S5AUDIT %E %C %c %n %R %r %I %O{suffix}"'])
     # Restrict both requested private addresses and hostnames that resolve to private IPs.
     lines.append(f'deny {u} * {",".join(BLOCKED)} * CONNECT')
     # SMTP abuse mitigation.
@@ -1034,7 +1081,7 @@ def free_port(start,end,excluded=None,existing=None):
         if p not in occupied:return p
     raise Fail('没有空闲端口')
 
-def make_node(args,excluded=None):
+def make_node(args,excluded=None,blocked=None):
     s=settings();validate_iface(s['wan_if']);local_route(s['wan_if'])
     existing=nodes()
     tag=must_id(args.id or ('s5-'+time.strftime('%Y%m%d%H%M%S')+'-'+secrets.token_hex(2)))
@@ -1042,7 +1089,11 @@ def make_node(args,excluded=None):
     sec=num(args.seconds,'D',1,2147483647)
     start=num(args.port_start,'PORT_START',1024,65535)
     end=num(args.port_end,'PORT_END',start,65535)
-    port=num(args.port,'PORT',1024,65535) if args.port is not None else free_port(start,end,excluded,existing)
+    blocked = blocked or {}
+    port=num(args.port,'PORT',1024,65535) if args.port is not None else free_port(
+        start,end,set(excluded or ()) | set(blocked),existing)
+    if port in blocked:
+        raise Fail(f"端口 {port} 有占用或独立规则：{'、'.join(sorted(blocked[port]))}")
     for n in existing:
         if n['port']==port:raise Fail('端口已被 SOCKS5 账号占用')
     # Verify physical port availability (includes listeners outside module).
@@ -1056,8 +1107,8 @@ def make_node(args,excluded=None):
         pub=num(args.public_port,'PUBLIC_PORT',1,65535)
     else:pub=port
     passwd=secrets.token_urlsafe(24).replace('-','A').replace('_','B')
-    q=({'original':limit,'saved':0,'reset_at':epoch+D30 if sec>D30 else 0} if limit else None)
-    n={'id':tag,'instance':secrets.token_hex(16),'port':port,'public_port':pub,
+    q=({'original':limit,'saved':0,'reset_at':quota_deadline(epoch, epoch+sec, now=epoch)} if limit else None)
+    n={'id':tag,'instance':secrets.token_hex(16),'instance_audit':True,'port':port,'public_port':pub,
        'public_host':args.host or s['host'],'username':'u'+secrets.token_hex(8),
        'password':passwd,'created':epoch,'expires':epoch+sec,'seconds':sec,
        'ip_limit':num(args.ip_limit,'IP_LIMIT',0,65535),
@@ -1085,7 +1136,7 @@ def rollback_new(n):
     systemctl('disable',service(n),required=False)
     if systemctl('is-active','--quiet',service(n),required=False) is not None:
         raise Fail('创建失败且进程仍运行，保留防护和状态，拒绝清理')
-    sockets=cmd(['ss','-ltnH'],required=False) or ''
+    sockets=cmd(['ss','-ltnH'])
     if any(re.search(r':'+str(n['port'])+r'\s',line+' ') for line in sockets.splitlines()):
         raise Fail('创建失败但端口仍在监听，保留防护与元数据')
     try:
@@ -1100,8 +1151,17 @@ def do_add(args):
         prepare_dirs();ensure_tables()
         failed=set();retries=num(args.max_start_retries,'MAX_START_RETRIES',1,100)
         for attempt in range(retries):
-            n=make_node(args,failed)
-            atomic_json(nodefile(n['id']),n)
+            helper = runpy.run_path("/usr/local/lib/jieshu-portstate.py")
+            try:
+                with helper["locked"]():
+                    blocked = helper["inspect_ports"]()
+                    if (args.port is not None and os.getenv("JIESHU_KEEP_PORT_RULES") == "1"
+                            and helper["eligible_to_keep"](args.port, blocked.get(args.port, ()))):
+                        blocked.pop(args.port, None)
+                    n=make_node(args,failed,blocked)
+                    atomic_json(nodefile(n['id']),n)
+            except helper["PortError"] as error:
+                raise Fail(str(error)) from error
             try:
                 make_user(n,settings());verify_proxycfg(n)
                 apply_ip(n);apply_quota(n)
@@ -1240,13 +1300,22 @@ def socks_handshake(n):
 
 def do_del(n, *, stop_post=False):
     # Must run with manager lock, EXCEPT stop-post which can no-op if busy.
+    if n["phase"] != "deleting":
+        helper = runpy.run_path("/usr/local/lib/jieshu-portstate.py")
+        try:
+            with helper["locked"]():
+                n["phase"] = "deleting"
+                atomic_json(nodefile(n["id"]), n)
+        except helper["PortError"] as error:
+            raise Fail(str(error)) from error
     if not stop_post:
         systemctl('stop',service(n),required=False,timeout=25)
     if systemctl('is-active','--quiet',service(n),required=False) is not None:
         raise Fail('进程仍在运行，拒绝撤销 nft 防护')
-    openports=cmd(['ss','-ltnH'],required=False) or ''
+    openports=cmd(['ss','-ltnH'])
     if any(re.search(r':'+str(n['port'])+r'\s',line+' ') for line in openports.splitlines()):
         raise Fail('监听端口仍在使用，拒绝撤销 nft 防护')
+    cmd(["/usr/local/lib/jieshu-portstate.py", "cleanup", str(n["port"]), n["instance"]])
     # Remove quota and IP rules before deleting owner metadata so orphan
     # resources can still be found after partial failure.
     execute_batch(delete_block(TABLE_Q,n['port'],'s5m-q-'))
@@ -1360,12 +1429,14 @@ def operate(args):
         return display(port, num(args.days, 'DAYS', 1, 90), unit)
     if action=='run':
         n=node(args.id)
-        if n['expires']<=int(time.time()):return
+        if n['phase']=='deleting' or n['expires']<=int(time.time()):return
         if not ready(n):raise Fail('防护不完整，拒绝启动 SOCKS5')
         s=settings();validate_iface(s['wan_if']);local_route(s['wan_if'])
         verify_proxycfg(n)  # Never start 3proxy with a modified/unaudited ACL.
         seconds=max(0,n['expires']-int(time.time()))
         if not seconds:return
+        if (Path("/var/lib/jieshu/node-pauses") / str(n["port"])).is_file():
+            cmd(["/usr/local/lib/jieshu-portstate.py", "restore-pause", str(n["port"]), n["instance"]])
         # timeout enforces exact epoch while GC performs final cleanup.
         os.execv('/usr/bin/timeout',['timeout','--foreground',str(seconds),BIN,str(proxycfg(args.id))])
     if action=='stop-post':
@@ -1395,11 +1466,11 @@ def operate(args):
             for n in nodes():
                 try:
                     if action=='gc':
-                        if n['expires']<=int(time.time()):do_del(n)
+                        if n['phase']=='deleting' or n['expires']<=int(time.time()):do_del(n)
                     elif action=='save':save_quota(n)
                     elif action=='reset':quota_reset(n)
                     elif action in ('restore','watch'):
-                        if n['expires']<=int(time.time()):do_del(n);continue
+                        if n['phase']=='deleting' or n['expires']<=int(time.time()):do_del(n);continue
                         if n['phase']=='creating':
                             # Crash during creation: never turn a credential that
                             # the owner never received into a live proxy account.
@@ -1431,7 +1502,7 @@ def operate(args):
                 except Exception as e:errors.append(f'{n["id"]}: {e}')
             if errors:raise Fail('部分删除失败：'+'; '.join(errors))
         return
-    if action in ('list','audit','show','link','quota','pq-show'):
+    if action in ('list','audit','show','link','quota','pq-show','ip-show'):
         with locked():
             if action in ('list','audit'):
                 list_accounts(getattr(args,'id',None),audit=action=='audit');return
@@ -1440,6 +1511,16 @@ def operate(args):
                 print(json.dumps(nstate(n,expose=args.credentials),indent=2,ensure_ascii=False));return
             if action=='link':
                 print(connection_link(n));return
+            if action == 'ip-show':
+                if n['phase'] == 'deleting':
+                    raise Fail('节点正在等待永久清理')
+                if not n['ip_limit']:
+                    print('未启用 IP 限制');return
+                rows = nft_table(TABLE_IP)
+                count = occupied_ip_slots(n, rows)
+                print(f'端口 {n["port"]} 来源 IP 占用：{count if count is not None else "未知"}/{n["ip_limit"]}，占位超时 {n["sticky"]} 秒')
+                print('说明：这是最近活动 IP 的有效占位数，不等于实时 TCP 连接数。')
+                print(cmd(['nft','list','set','inet',TABLE_IP,ip_name(n['port'])]));return
             return show_quota(n)
     if action=='ddns-check':return ddns_check()
     if action=='ddns-set':return ddns_set(args)
@@ -1454,6 +1535,7 @@ def operate(args):
         ensure_tables()
         n=resolve_node(args.id)
         if action=='del':return do_del(n)
+        if n['phase']=='deleting':raise Fail('节点正在等待永久清理')
         if action=='ip-set':
             limit=num(args.ip_limit,'IP_LIMIT',1,65535)
             seconds=num(args.sticky if args.sticky is not None else n['sticky'],'STICKY',1,2147483647)
@@ -1461,20 +1543,34 @@ def operate(args):
             print(f'IP 数量设为 {limit}，槽位时间 {seconds}s；原活跃槽位已重置');return
         if action=='ip-del':
             do_mutate(n,{'ip_limit':0},rebuild_ip=True);print('已取消来源 IP 数量限制');return
-        if action=='ip-show':
-            if not n['ip_limit']:
-                print('未启用 IP 限制');return
-            try:count=occupied_ip_slots(n,nft_table(TABLE_IP))
-            except Fail:count=None
-            print(f'端口 {n["port"]} 来源 IP 占用：{count if count is not None else "未知"}/{n["ip_limit"]}，占位超时 {n["sticky"]} 秒')
-            print('说明：这是最近活动 IP 的有效占位数，不等于实时 TCP 连接数。')
-            print(cmd(['nft','list','set','inet',TABLE_IP,ip_name(n['port'])]));return
-        if action=='pq-set':
-            if not args.confirm_reset:raise Fail('pq-set 会重置已用量及 30 天重置周期；必须加 --confirm-reset')
-            limit=gib_bytes(args.quota_gib)
-            if limit is None:raise Fail('请提供 --quota-gib')
-            do_mutate(n,{'quota':{'original':limit,'saved':0,'reset_at':0}},rebuild_q=True)
-            print('总配额已重新设置（从零开始计量，不启用自动 30 天重置）');return
+        if action=='renew':
+            if not args.confirm:
+                raise Fail("续期可能短暂重启目标节点；必须加 --confirm")
+            return update_expiry(n, num(args.seconds, "增加秒数", 1, 2147483647))
+        if action in ("pq-set", "pq-clear", "pq-remaining"):
+            if not args.confirm_reset:
+                raise Fail("此配额操作会改变本期用量；必须加 --confirm-reset")
+            if n["phase"] != "active" or n["expires"] <= int(time.time()):
+                raise Fail("节点已到期或正在处理")
+            old = n["quota"]
+            if action == "pq-set":
+                limit = gib_bytes(args.quota_gib)
+                schedule = quota_deadline(n["created"], n["expires"], (old or {}).get("reset_at", 0))
+                update = {"original": limit, "saved": 0, "reset_at": schedule}
+            else:
+                if old is None:
+                    raise Fail("此节点没有配额")
+                update = dict(old, saved=0)
+                if action == "pq-remaining":
+                    if not old.get("reset_at") or old["reset_at"] <= int(time.time()):
+                        raise Fail("当前没有尚未到期的自动重置周期")
+                    remaining = 0 if args.quota_gib == "0" else gib_bytes(args.quota_gib)
+                    if remaining > old["original"]:
+                        raise Fail("本期剩余不能超过原总配额")
+                    update["saved"] = old["original"] - remaining
+            do_mutate(n, {"quota": update}, rebuild_q=True)
+            print("已更新本期配额及用量，自动重置按原节点周期执行")
+            return
         if action=='pq-del':
             do_mutate(n,{'quota':None},rebuild_q=True)
             print('已取消流量配额');return
@@ -1584,7 +1680,11 @@ def parser():
         p=sub.add_parser(name);p.add_argument('id')
         if name=='show':p.add_argument('--credentials',action='store_true')
     p=sub.add_parser('ip-set');p.add_argument('id');p.add_argument('ip_limit');p.add_argument('sticky',nargs='?')
-    p=sub.add_parser('pq-set');p.add_argument('id');p.add_argument('quota_gib');p.add_argument('--confirm-reset',action='store_true')
+    for action in ('pq-set', 'pq-clear', 'pq-remaining'):
+        p=sub.add_parser(action);p.add_argument('id')
+        if action != 'pq-clear':p.add_argument('quota_gib')
+        p.add_argument('--confirm-reset',action='store_true')
+    p=sub.add_parser('renew');p.add_argument('id');p.add_argument('seconds');p.add_argument('--confirm',action='store_true')
     return ap
 
 def main():

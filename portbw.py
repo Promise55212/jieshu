@@ -1,1965 +1,857 @@
 #!/usr/bin/env python3
-"""Standalone TCP+UDP shared port bandwidth policies. Owns only inet pbw_policy and tc filter slots.
+"""Independent per-port bandwidth shaping for locally served TCP and UDP."""
 
-No dependency on VLESS, SOCKS5, WireGuard, or any external node lifecycle.
-Never changes a device root qdisc, BBR, iptables, or other nft tables.
-"""
-from __future__ import annotations
 import argparse
+from collections import deque
 from contextlib import contextmanager
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException
 import fcntl
 import json
-import math
-import copy
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
-STATE=Path(os.getenv('PORTBW_STATE','/var/lib/portbw'))
-CONF=Path(os.getenv('PORTBW_CONF','/etc/portbw'))
-LOCK=Path(os.getenv('PORTBW_LOCK','/run/portbw/manager.lock'))
-UNITS=Path(os.getenv('PORTBW_UNITS','/etc/systemd/system'))
-VOLATILE=Path(os.getenv('PORTBW_RUN','/run/portbw'))/'auto'
-TABLE='pbw_policy'
-CHAIN={'up':'inbound','down':'outbound'}
-PORT_RE=re.compile(r'^[0-9]{1,5}$')
-IF_RE=re.compile(r'^[a-zA-Z0-9_.-]{1,15}$')
-# High handle namespace; legacy handle=port must NEVER be auto-adopted/deleted.
-TC_HANDLE_PREFIX=0x0b700000
-TC_POLICE_PREFIX=0x6d000000
-FAMILIES=(4,6)
-TRANSPORTS=('tcp','udp')
-OWNED_RULE_RE=re.compile(r'^pbw-([1-9][0-9]{0,4})-(up|down)-(drop|count)$')
 
-class Error(Exception):pass
+DIRS = ('up', 'down')
+HOOK = {'up': 'ingress', 'down': 'egress'}
+FIELD = {'up': 'dst_port', 'down': 'src_port'}
+MATCHES = ((120, 'ip', 'tcp'), (121, 'ip', 'udp'),
+           (122, 'ipv6', 'tcp'), (123, 'ipv6', 'udp'))
+STATE = Path(os.environ.get('PORTBW_STATE_DIR', '/var/lib/portbw-tbf')) / 'policies.json'
+RUN = Path(os.environ.get('PORTBW_RUN_DIR', '/run/portbw-tbf'))
+# Leave room for bursts before the physical interface's fq pacer.
+LATENCY = 160000
+QUEUE_SETTLE_SECONDS = 4
+QUEUE_SETTLE_MAX_SECONDS = 9
+MAX_TRANSITION_LATENCY = 400000
+BOOT = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
 
-def run(argv, *, input=None, check=True, timeout=25):
+
+class Error(Exception):
+    pass
+
+
+class ShapeError(Error):
+    pass
+
+
+def command(*args):
     try:
-        res=subprocess.run([str(x) for x in argv], input=input, text=True,
-                           capture_output=True, timeout=timeout,env=dict(os.environ,LC_ALL='C'))
-    except (OSError,subprocess.TimeoutExpired) as e:
-        if not check:return None
-        raise Error(f'{argv[0]} 执行失败：{e}') from e
-    if res.returncode:
-        if not check:return None
-        raise Error(f'{" ".join(map(str,argv))}：{res.stderr.strip()[:600]}')
-    return res.stdout
+        result = subprocess.run(args, text=True, capture_output=True, timeout=8,
+                                env=dict(os.environ, LC_ALL='C'))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise Error(f'{args[0]}: {exc}') from exc
+    if result.returncode:
+        raise Error(f'{" ".join(args)}: {result.stderr.strip() or result.returncode}')
+    return result.stdout
 
-def write_atomic(path, data, mode=0o600):
-    path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-    fd,temporary=tempfile.mkstemp(prefix='.'+path.name+'.',dir=path.parent)
+
+def query(*args):
+    return json.loads(command(*args))
+
+
+def read(path, default):
     try:
-        with os.fdopen(fd,'wb') as f:
-            f.write(data);f.flush();os.fchmod(f.fileno(),mode);os.fsync(f.fileno())
-        os.replace(temporary,path)
-        fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
-        try:os.fsync(fd)
-        finally:os.close(fd)
-    finally:
-        if os.path.lexists(temporary):os.unlink(temporary)
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
 
-def write_json(p,obj):
-    write_atomic(p,(json.dumps(obj,indent=2,ensure_ascii=False,sort_keys=True)+'\n').encode())
 
-def read_json(p,default=None):
-    if not p.exists():
-        if default is not None:return default
-        raise Error(f'缺少配置：{p}')
-    if p.is_symlink():raise Error(f'拒绝符号链接：{p}')
-    try:return json.loads(p.read_text(encoding='utf8'))
-    except (ValueError,OSError) as e:raise Error(f'状态不能解析：{p} ({e})') from e
-
-def port_num(x):
-    if not PORT_RE.fullmatch(str(x)) or not 1<=int(x)<=65535:raise Error('端口必须在 1~65535')
-    return int(x)
-
-def rate_bytes(value):
-    """User units decimal Mbps; exact integer bytes/s; zero means no limit."""
-    try:amount=Decimal(str(value))
-    except InvalidOperation as e:raise Error('Mbps 必须为数字') from e
-    if not amount.is_finite() or not (Decimal(0)<=amount<=Decimal(100000)):
-        raise Error('Mbps 必须在 0~100000 之间')
-    b=amount*Decimal(125000)
-    if b!=int(b) or (amount>0 and b<1500):
-        raise Error('Mbps 换算为整数 bytes/s 后必须 >= 1500；建议至少 0.012 Mbps')
-    return int(b)
-
-def rate_mbps(x):
-    result=Decimal(x)/Decimal(125000)
-    return format(result.normalize(),'f')
-
-def burst_bytes(b):
-    # 16KiB minimum for MTU, with bounded additional burst tolerance.
-    return max(16384,min(int(b//8),131072))
-
-def port_file(port):return STATE/'ports'/f'{port_num(port)}.json'
-def cfg():
-    value=read_json(CONF/'config.json')
-    if (not isinstance(value,dict) or not isinstance(value.get('iface'),str)
-        or not IF_RE.fullmatch(value['iface']) or value['iface'] in ('.','..')
-        or type(value.get('tc_enabled')) is not bool):
-        raise Error('全局配置损坏；保留内核规则，拒绝猜测接口/模式')
-    return value
-
-def records():
-    rows={}
-    for p in sorted((STATE/'ports').glob('*.json')):
-        try:port=port_num(p.stem)
-        except Error:raise Error(f'非法配置文件名：{p}')
-        rec=read_json(p)
-        validate_record(port,rec)
-        rows[port]=rec
-    return rows
-
-def records_for_watch():
-    """Read valid ports independently; report damaged records without erasing them.
-
-    Destructive operations and tc slot allocation still use strict records()
-    to avoid adopting a slot if a damaged file could conceal its ownership.
-    """
-    good={};issues=[]
-    for p in sorted((STATE/'ports').glob('*.json')):
+def save(path, value, durable=False):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
         try:
-            port=port_num(p.stem)
-            rec=read_json(p)
-            validate_record(port,rec)
-            good[port]=rec
-        except (Error,OSError,ValueError,KeyError,TypeError) as exc:
-            issues.append(f'{p.name}: {exc}')
-    return good,issues
+            json.dump(value, f, separators=(',', ':'))
+            f.flush()
+            if durable:
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            if durable:
+                fd = os.open(path.parent, os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 @contextmanager
-def lock(wait=60,try_only=False):
-    LOCK.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
-    with LOCK.open('a+') as f:
-        stop=time.monotonic()+wait
-        while True:
-            try:fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB);break
-            except BlockingIOError:
-                if try_only:yield False;return
-                if time.monotonic()>stop:raise Error('portbw 管理锁繁忙')
-                time.sleep(.1)
-        try:yield True
-        finally:fcntl.flock(f,fcntl.LOCK_UN)
-
-def nft_snapshot(required=True):
-    # Missing table and failed nft query must not be conflated.
-    args=['nft','-j','-a','list','table','inet',TABLE]
-    try:
-        proc=subprocess.run(args,text=True,capture_output=True,timeout=25,env=dict(os.environ,LC_ALL='C'))
-    except (OSError,subprocess.TimeoutExpired) as e:
-        raise Error(f'nft 快照查询失败：{e}') from e
-    if proc.returncode:
-        err=proc.stderr.lower()
-        if not required and ('no such file' in err or 'does not exist' in err):
-            return None
-        raise Error(f'nft 快照查询异常（非空表）：{proc.stderr[:500]}')
-    try:return json.loads(proc.stdout)['nftables']
-    except (ValueError,KeyError,TypeError) as e:raise Error('nftables 规则 JSON 无法解析') from e
-
-def _check_owned_table(items,allow_missing=False):
-    if items is None:raise Error('nft 限速表缺失')
-    chains={}
-    for entry in items:
-        if 'metainfo' in entry:continue
-        if 'table' in entry:
-            obj=entry['table']
-            if obj.get('family')!='inet' or obj.get('name')!=TABLE:
-                raise Error('nft 表身份异常')
-        elif 'chain' in entry:
-            c=entry['chain'];name=c.get('name')
-            if name not in CHAIN.values() or name in chains:
-                raise Error('nft 模块表出现额外/重复链，拒绝覆盖')
-            expect='input' if name=='inbound' else 'output'
-            if c.get('family','inet')!='inet' or c.get('table',TABLE)!=TABLE \
-                or c.get('type')!='filter' or c.get('hook')!=expect \
-                or c.get('policy')!='accept' or c.get('prio')!=-5:
-                raise Error(f'{TABLE}/{name} 基链属性被修改，拒绝覆盖')
-            chains[name]=c
-        elif 'rule' in entry:
-            r=entry['rule']
-            match=OWNED_RULE_RE.fullmatch(str(r.get('comment','')))
-            if r.get('chain') not in CHAIN.values() or not match:
-                raise Error('nft 模块链出现非本模块管理的规则，拒绝覆盖')
-            if type(r.get('handle')) is not int:raise Error('nft 规则缺少可用句柄')
-            # A forged comment on ANOTHER port must not mask an early ACCEPT or
-            # an incorrect port match that can bypass this customer's limiter.
-            if not _rule_exact(r,int(match.group(1)),match.group(2),match.group(3)):
-                raise Error('nft 存在标记为本模块但表达式不符的规则，拒绝覆盖')
-        elif 'limit' in entry or 'counter' in entry:
-            kind='limit' if 'limit' in entry else 'counter'
-            name=entry[kind].get('name','')
-            if not re.fullmatch(r'pbw_[ud]_([1-9][0-9]{0,4})' if kind=='limit'
-                                   else r'pbw_c[ud]_([1-9][0-9]{0,4})',str(name)):
-                raise Error('nft 模块表出现未登记命名对象，拒绝覆盖')
-        else:
-            raise Error('nft 模块表包含未知内核对象，拒绝覆盖')
-    if not allow_missing and set(chains)!=set(CHAIN.values()):
-        raise Error(f'nft 基链缺失：{set(CHAIN.values())-set(chains)}')
-    return chains
-
-def validate_base(items):
-    _check_owned_table(items)
-
-def ensure_base():
-    items=nft_snapshot(False)
-    if items is None:
-        script=f'''add table inet {TABLE}
-add chain inet {TABLE} inbound {{ type filter hook input priority -5; policy accept; }}
-add chain inet {TABLE} outbound {{ type filter hook output priority -5; policy accept; }}
-'''
-        run(['nft','-f','-'],input=script)
-    else:
-        chains=_check_owned_table(items,allow_missing=True)
-        missing=set(CHAIN.values())-set(chains)
-        if not missing:
-            # This exact snapshot has already passed every global ownership and
-            # chain check; a second nft dump cannot strengthen that validation.
-            return items
-        if missing:
-            # Repair only genuinely missing owned chains. Never flush or replace others.
-            script=''.join(f'add chain inet {TABLE} {name} {{ type filter hook '
-                           f'{"input" if name=="inbound" else "output"} priority -5; policy accept; }}\n'
-                           for name in sorted(missing))
-            run(['nft','-f','-'],input=script)
-    items=nft_snapshot()
-    validate_base(items)
-    return items
-
-def limitname(direction,port):return f'pbw_{"u" if direction=="up" else "d"}_{port}'
-def countname(direction,port):return f'pbw_c{"u" if direction=="up" else "d"}_{port}'
-def comment(direction,port,suffix):return f'pbw-{port}-{direction}-{suffix}'
-
-def owned(items,port):
-    rules=[];objects=[]
-    expected={limitname(d,port) for d in CHAIN}|{countname(d,port) for d in CHAIN}
-    for row in items:
-        rule=row.get('rule')
-        if rule and str(rule.get('comment','')).startswith(f'pbw-{port}-'):
-            if rule.get('chain') not in CHAIN.values() or type(rule.get('handle')) is not int:
-                raise Error('nft 管理规则句柄异常')
-            rules.append((rule['chain'],rule['handle']))
-        for kind in ('limit','counter'):
-            obj=row.get(kind)
-            if obj and obj.get('name') in expected:objects.append((kind,obj['name']))
-    return rules,objects
-
-def expected_comments(port,rec):
-    return {comment(direction,port,suffix)
-            for direction in CHAIN if rec[direction]>0
-            for suffix in (('drop','count') if direction=='up' else ('count',))}
-
-def _named_ref(expr,kind):
-    val=expr.get(kind,'__missing__') if isinstance(expr,dict) else '__missing__'
-    if isinstance(val,dict):val=val.get('name')
-    return val
-
-# nftables version-dependent JSON representations of byte-based limits:
-#   Legacy: {"rate": 1250000, "unit": "bytes", "burst": 131072}
-#   Debian 12 nft 1.0.6: {"rate": 1250000, "rate_unit": "bytes",
-#                       "burst": 128, "burst_unit": "kbytes"}
-# Normalize both to bytes; reject unknown units and malformed quantities.
-_NFT_BYTE_UNITS = {'bytes': 1, 'kbytes': 1024, 'mbytes': 1024 ** 2,
-                   'gbytes': 1024 ** 3}
-
-def _nft_bytes(value, name, unit_field, *, burst=False):
-    qty=value.get(name)
-    if type(qty) is not int or qty < 0:
-        return None
-    if unit_field in value:
-        unit=value[unit_field]
-    elif 'unit' in value:  # Legacy named limit JSON format
-        unit=value['unit']
-    elif burst and 'rate_unit' in value:
-        # nft JSON defaults an omitted burst_unit to bytes.
-        unit='bytes'
-    else:
-        return None
-    multiplier=_NFT_BYTE_UNITS.get(unit)
-    return qty * multiplier if multiplier is not None else None
-
-def _limit_rate(value):
-    return _nft_bytes(value,'rate','rate_unit')
-
-def _limit_burst(value):
-    return _nft_bytes(value,'burst','burst_unit',burst=True)
-
-def _rule_exact(rule,port,d,kind):
-    if rule.get('chain')!=CHAIN[d] or rule.get('family','inet')!='inet' \
-       or rule.get('table',TABLE)!=TABLE:return False
-    field='dport' if d=='up' else 'sport'
-    # One rule and one named limiter for both TCP/UDP and IPv4/IPv6.
-    # nftables JSON represents set membership as == or in, depending on version.
-    expr=rule.get('expr')
-    if not isinstance(expr,list) or len(expr)!=(4 if kind=='drop' else 3):return False
-    proto=expr[0].get('match') if isinstance(expr[0],dict) else None
-    if not isinstance(proto,dict) or proto.get('op') not in ('==','in') \
-       or proto.get('left')!={'meta':{'key':'l4proto'}}:return False
-    values=proto.get('right',{}).get('set') if isinstance(proto.get('right'),dict) else None
-    if not isinstance(values,list) or len(values)!=2 \
-       or {str(x).lower() for x in values} not in ({'tcp','udp'},{'6','17'}):return False
-    if expr[1]!={'match':{'op':'==','left':{'payload':{'protocol':'th','field':field}},'right':port}}:
-        return False
-    if kind=='drop':
-        return d=='up' and _named_ref(expr[2],'limit')==limitname(d,port) and expr[3]=={'drop':None}
-    return _named_ref(expr[2],'counter')==countname(d,port)
-
-def _nft_watch_index(items):
-    """Index ONE already validated nft snapshot, preserving duplicate entries."""
-    rules={};objects={};limits={};order={};generation={}
-    for pos,row in enumerate(items):
-        r=row.get('rule')
-        if r:
-            c=str(r.get('comment',''))
-            match=OWNED_RULE_RE.fullmatch(c)
-            if match:
-                port=int(match[1]);direction=match[2]
-                rules.setdefault(port,[]).append(r)
-                generation.setdefault((port,direction),[]).append(r['handle'])
-                order[c]=pos  # Same last-occurrence semantics as original comprehension.
-        for kind in ('limit','counter'):
-            obj=row.get(kind)
-            if obj:
-                name=obj.get('name','')
-                port=int(name.rsplit('_',1)[-1])
-                objects.setdefault(port,[]).append((kind,name))
-                if kind=='limit':limits.setdefault(name,[]).append(obj)
-    for handles in generation.values():handles.sort()
-    return {'rules':rules,'objects':objects,'limits':limits,
-            'order':order,'generation':generation}
-
-
-def nft_ok(port,rec,items=None,*,validated=False,index=None):
-    try:
-        if items is None:items=nft_snapshot()
-        if not validated:
-            validate_base(items)  # Includes isolation: no foreign rule in our chains.
-        if index is None:
-            rules,objects=owned(items,port)
-            rows=[x['rule'] for x in items if 'rule' in x and str(x['rule'].get('comment','')).startswith(f'pbw-{port}-')]
-        else:
-            rows=index['rules'].get(port,[])
-            rules=[(r['chain'],r['handle']) for r in rows]
-            objects=index['objects'].get(port,[])
-        desired=expected_comments(port,rec)
-        if {x['comment'] for x in rows}!=desired or len(rows)!=len(desired):return False
-        # Inbound: nft and tc can both police. Outbound: nft OUTPUT drops
-        # return EPERM to local UDP sendmsg(), aborting apps such as iperf3.
-        # Only shared tc egress enforces outbound; nft keeps an exact counter.
-        expected_obj={(kind,fun(d,port)) for d in CHAIN if rec[d]>0
-                      for kind,fun in ((('limit',limitname),('counter',countname)) if d=='up'
-                                       else (('counter',countname),))}
-        if set(objects)!=expected_obj or len(objects)!=len(expected_obj):return False
-        for d in CHAIN:
-            if not rec[d]:continue
-            if d=='up':
-                lims=([x['limit'] for x in items if 'limit' in x and x['limit'].get('name')==limitname(d,port)]
-                      if index is None else index['limits'].get(limitname(d,port),[]))
-                if len(lims)!=1:return False
-                lim=lims[0]
-                if _limit_rate(lim)!=rec[d] or lim.get('per','second')!='second' \
-                    or lim.get('inv') is not True \
-                    or _limit_burst(lim)!=burst_bytes(rec[d]):return False
-            for kind in (('drop','count') if d=='up' else ('count',)):
-                selected=[r for r in rows if r['comment']==comment(d,port,kind)]
-                if len(selected)!=1 or not _rule_exact(selected[0],port,d,kind):return False
-            # DROP must precede named counter, and no earlier accept/bypass exists.
-            order=({r['comment']:i for i,x in enumerate(items) if (r:=x.get('rule'))}
-                   if index is None else index['order'])
-            if d=='up' and order[comment(d,port,'drop')]>=order[comment(d,port,'count')]:return False
-        return True
-    except (Error,ValueError,TypeError,KeyError,StopIteration):return False
-
-def nft_direction_ok(port,rec,items,direction):
-    other='down' if direction=='up' else 'up'
-    excluded={limitname(other,port),countname(other,port)}
-    subset=[x for x in items
-            if not (x.get('rule',{}).get('comment','').startswith(f'pbw-{port}-{other}-')
-                    or any(x.get(k,{}).get('name') in excluded for k in ('limit','counter')))]
-    test=dict(rec);test[other]=0
-    return nft_ok(port,test,subset)
-
-def apply_nft(port,rec):
-    items=ensure_base()
-    dirty={d for d in CHAIN if not nft_direction_ok(port,rec,items,d)}
-    rows,objs=owned(items,port)
-    rows=[(c,h) for c,h in rows if c in {CHAIN[d] for d in dirty}]
-    names={fn(d,port) for d in dirty for fn in (limitname,countname)}
-    objs=[(k,n) for k,n in objs if n in names]
-    script=[f'delete rule inet {TABLE} {chain} handle {h}' for chain,h in sorted(rows,key=lambda e:e[1],reverse=True)]
-    script += [f'delete {kind} inet {TABLE} {name}' for kind,name in objs]
-    for d in CHAIN:
-        if d not in dirty:continue
-        b=rec[d]
-        if not b:continue
-        l=limitname(d,port);c=countname(d,port);f='dport' if d=='up' else 'sport'
-        if d=='up':
-            script.extend([
-                f'add limit inet {TABLE} {l} {{ rate over {b} bytes/second burst {burst_bytes(b)} bytes; }}',
-                f'add counter inet {TABLE} {c}',
-                f'add rule inet {TABLE} {CHAIN[d]} meta l4proto {{ tcp, udp }} th {f} {port} limit name "{l}" drop comment "{comment(d,port,"drop")}"',
-                f'add rule inet {TABLE} {CHAIN[d]} meta l4proto {{ tcp, udp }} th {f} {port} counter name "{c}" comment "{comment(d,port,"count")}"'])
-        else:
-            # No OUTPUT nft DROP: exceedance would raise EPERM to UDP apps.
-            # The single tc egress policer is the enforceable aggregate cap.
-            script.extend([
-                f'add counter inet {TABLE} {c}',
-                f'add rule inet {TABLE} {CHAIN[d]} meta l4proto {{ tcp, udp }} th {f} {port} counter name "{c}" comment "{comment(d,port,"count")}"'])
-    if script:run(['nft','-f','-'],input='\n'.join(script)+'\n')
-    if not nft_ok(port,rec):raise Error(f'端口 {port}: nft 限速未能通过生效校验')
-
-def tc_qdiscs(iface):
-    raw=run(['tc','-j','qdisc','show','dev',iface])
-    try:return json.loads(raw)
-    except ValueError as e:raise Error('tc qdisc JSON 无法解析') from e
-
-def tc_prepare(iface):
-    kinds={e.get('kind') for e in tc_qdiscs(iface)}
-    if 'clsact' in kinds:return
-    if 'ingress' in kinds:raise Error(f'{iface} 已有 ingress qdisc，不能安全附加 clsact；使用 --nft-only 或检查原规则')
-    # Never change the root queuing discipline / fq / BBR settings.
-    run(['tc','qdisc','add','dev',iface,'clsact'])
-
-def tc_filters(iface,dir):
-    raw=run(['tc','-j','filter','show','dev',iface,dir])
-    try:
-        val=json.loads(raw)
-        if not isinstance(val,list):raise ValueError('expected list')
-        return val
-    except (ValueError,TypeError) as e:raise Error('tc filter JSON 无法解析') from e
-
-def tc_protocol(family):return 'ip' if family==4 else 'ipv6'
-
-def tc_handle(port):
-    return TC_HANDLE_PREFIX | port_num(port)
-
-def tc_slot_key(family,transport):
-    return f'{family}_{transport}'
-
-def tc_pref(port,family,transport,rec=None):
-    key=tc_slot_key(family,transport)
-    value=(rec or {}).get('tc_prefs',{}).get(key)
-    if type(value) is not int or not 1<=value<=65535:
-        raise Error(f'{port}: IPv{family} {transport} tc pref 无效')
-    return value
-
-def tc_police_index(port,direction):
-    # Deterministic, per-port, per-direction shared policer index, all L3/L4
-    # filters point to this SINGLE tc action. No mixing between up and down.
-    return TC_POLICE_PREFIX + port_num(port)*2 + (1 if direction=='down' else 0)
-
-def _tc_slot_owned(row,port,direction,family,transport):
-    opts=row.get('options')
-    if row.get('protocol')!=tc_protocol(family) or row.get('kind')!='flower' or not isinstance(opts,dict):
-        return False
-    handle=opts.get('handle',row.get('handle',''))
-    try:handle=handle if isinstance(handle,int) else int(str(handle),16)
-    except (ValueError,TypeError):return False
-    keys=opts.get('keys')
-    field='dst_port' if direction=='up' else 'src_port'
-    return (handle==tc_handle(port) and row.get('chain',0) in (0,'0')
-            and isinstance(keys,dict)
-            and set(keys) in ({'ip_proto',field},{'ip_proto',field,'eth_type'})
-            and str(keys['ip_proto']).lower() in (transport, '6' if transport=='tcp' else '17')
-            and str(keys[field])==str(port)
-            and ('eth_type' not in keys or keys['eth_type']==('ipv4' if family==4 else 'ipv6')))
-
-def _legacy_slot_owned(row,port,direction):
-    opts=row.get('options')
-    if not isinstance(opts,dict) or row.get('kind')!='flower' or row.get('chain',0) not in (0,'0'):
-        return False
-    family={'ip':4,'ipv6':6}.get(row.get('protocol'))
-    if family is None:return False
-    h=opts.get('handle',row.get('handle',''))
-    try:h=h if isinstance(h,int) else int(str(h),16)
-    except (ValueError,TypeError):return False
-    field='dst_port' if direction=='up' else 'src_port'
-    keys=opts.get('keys')
-    return (h==port and int(row.get('pref',-1))==port and isinstance(keys,dict)
-            and set(keys) in ({'ip_proto',field},{'ip_proto',field,'eth_type'})
-            and str(keys['ip_proto']).lower() in ('tcp','6') and str(keys[field])==str(port)
-            and ('eth_type' not in keys or keys['eth_type']==('ipv4' if family==4 else 'ipv6')))
-
-def _used_tc_prefs(all_rows,port,direction,family,transport):
-    """Return preferences used by any rule other than the exact owned slot."""
-    groups={}
-    for row in all_rows:
-        try:pref=int(row['pref'])
-        except (ValueError,TypeError,KeyError):continue
-        if 1<=pref<=65535:groups.setdefault(pref,[]).append(row)
-    busy=set()
-    for pref,rows in groups.items():
-        details=[r for r in rows if isinstance(r.get('options'),dict)]
-        if not details or not all(_tc_slot_owned(r,port,direction,family,transport) for r in details):
-            busy.add(pref)
-    return busy
-
-def ensure_tc_prefs(port,rec,iface,*,watch_rows=None,damaged_siblings=False):
-    """Verify allocated slots; allocate NEW slots only with a complete inventory.
-
-    The watchdog may repair an already allocated, valid port even when a
-    different port record is damaged.  It must not allocate any new prefs in
-    that situation: the damaged record may conceal previously reserved prefs.
-    CLI operations still require the strict complete records() inventory.
-    Every existing pref is independently checked against both live tc directions
-    before making changes, whether the inventory is partial or complete.
-    """
-    if watch_rows is None and damaged_siblings:
-        raise Error('不允许在没有已验证端口清单时使用损坏配置隔离模式')
-    rows={d:tc_filters(iface,d) for d in ('ingress','egress')}
-    existing=rec.get('tc_prefs')
-    if damaged_siblings and existing is None:
-        raise Error(f'{port}: 其他端口配置损坏，拒绝分配新的 tc pref；修复配置后重试')
-    used=set()
-    inventory=records() if watch_rows is None else watch_rows
-    if watch_rows is not None and (port not in watch_rows or watch_rows[port] is not rec):
-        raise Error(f'{port}: watchdog 已验证记录不一致，拒绝更改 tc')
-    for other,r in inventory.items():
-        if other==port:continue
-        prefs=r.get('tc_prefs')
-        if not isinstance(prefs,dict) or set(prefs)!={tc_slot_key(f,t) for f in FAMILIES for t in TRANSPORTS}:
-            raise Error(f'{other}: 检测到旧版/损坏的 tc pref，测试版要求恢复未安装 portbw 的快照')
-        for value in prefs.values():
-            if type(value) is not int or not 1<=value<=65535 or value in used:
-                raise Error(f'{other}: tc pref 重复/损坏')
-            used.add(value)
-    slots=[(f,t) for f in FAMILIES for t in TRANSPORTS]
-    if existing is not None:
-        if not isinstance(existing,dict) or set(existing)!={tc_slot_key(f,t) for f,t in slots}:
-            raise Error(f'{port}: 检测到旧版 tc 状态，请恢复干净快照后再测试')
-        selected={key:tc_pref(port,int(key[0]),key[2:],rec) for key in existing}
-        if len(set(selected.values()))!=len(slots) or any(v in used for v in selected.values()):
-            raise Error('tc pref 与其他端口冲突')
-    else:
-        selected={}
-        def occupied(pref,family,transport):
-            if pref in used:return True
-            for direction,tcdir in (('up','ingress'),('down','egress')):
-                if pref in _used_tc_prefs(rows[tcdir],port,direction,family,transport):return True
-            return False
-        for family,transport in slots:
-            # Reserve port priority for v4 TCP, otherwise search downwards.
-            pref=port if (family,transport)==(4,'tcp') and not occupied(port,family,transport) else None
-            if pref is None:
-                for candidate in range(65535,0,-1):
-                    if not occupied(candidate,family,transport):pref=candidate;break
-            if pref is None:raise Error('tc 优先级不足，无法为 TCP/UDP 双栈分配四个槽位')
-            selected[tc_slot_key(family,transport)]=pref
-            used.add(pref)
-    for direction,tcdir in (('up','ingress'),('down','egress')):
-        for family,transport in slots:
-            pref=selected[tc_slot_key(family,transport)]
-            if pref in _used_tc_prefs(rows[tcdir],port,direction,family,transport):
-                raise Error(f'{port} {tcdir}: pref={pref} 存在非本模块 tc 规则')
-    if existing is None:
-        rec['tc_prefs']=selected
-        rec['pending']=True
-        write_json(port_file(port),rec)
-    return selected
-
-def tc_target(port,direction,family,transport,rec):
-    return {'pref':tc_pref(port,family,transport,rec),'protocol':tc_protocol(family),
-            'handle':f'0x{tc_handle(port):x}',
-            'field':'dst_port' if direction=='up' else 'src_port'}
-
-def tc_find(iface,port,direction,family,transport,rec,rows=None,strict=True):
-    expected=tc_target(port,direction,family,transport,rec)
-    if rows is None:rows=tc_filters(iface,'ingress' if direction=='up' else 'egress')
-    candidates=[]
-    for entry in rows:
-        try:epref=int(entry.get('pref',-1))
-        except (TypeError,ValueError):continue
-        if epref!=expected['pref']:continue
-        opts=entry.get('options')
-        if not isinstance(opts,dict):continue
-        if not _tc_slot_owned(entry,port,direction,family,transport):
-            if strict:raise Error(f'{iface} {direction} IPv{family}/{transport}: pref={expected["pref"]} 被外部过滤器占用')
-            continue
-        candidates.append(entry)
-    if len(candidates)>1:raise Error('tc 检测到重复过滤器')
-    return candidates[0] if candidates else None
-
-def _quantity_bytes(number,unit):
-    factor={'':1,'k':1000,'m':1000000,'g':1000000000,
-            'ki':1024,'mi':1024**2,'gi':1024**3}
-    return Decimal(number)*factor[unit.lower()]
-
-def tc_burst_kb(rate,direction='down'):
-    # Ingress policing with a small (0.1s) bucket severely underdelivers
-    # TCP goodput on GSO/TSO traffic: on Helan 20 Mbps -> ~9.4 Mbps.
-    # Isolated kernel trials showed 1 MiB restores ~20 Mbps while retaining
-    # both nft DROP and a single shared tc action across TCP/UDP and v4/v6.
-    # Permit at most ~0.5s of tokens, capped at 1 MiB. Keep the existing
-    # egress now uses the same capped half-second allowance after testing.
-    if direction=='up':
-        return max(64,min(1024,(rate+2047)//2048))
-    if direction=='down':
-        # Real TCP receiver-goodput on Helan with the old 0.1s egress
-        # bucket was 0.315/7.586/17.645 Mbps under 5/20/40 Mbps caps.
-        # Half-second bounded burst gave 4.811/19.138/37.482 Mbps.
-        # Keep the configured sustained rate; allow bounded packet trains.
-        return max(64,min(1024,(rate+2047)//2048))
-    raise Error('未知 tc 限速方向')
-
-def _tc_filter_body(text,port,direction,family,transport,pref):
-    protocol=tc_protocol(family)
-    head=re.compile(r'^filter protocol '+re.escape(protocol)+r' pref '+str(pref)+
-                    r' flower chain 0 handle (?:0x)?'+format(tc_handle(port),'x')+r'\b',re.M)
-    if isinstance(text,dict):
-        # Only complete filter blocks from this SAME snapshot; match with the
-        # original strict expression, including the exact owned handle.
-        for block in text.get((protocol,pref),()):
-            m=head.search(block)
-            if m:return block[m.end():]
-        return None
-    m=head.search(text)
-    if not m:return None
-    next_filter=re.search(r'^filter protocol ',text[m.end():],re.M)
-    return text[m.end():m.end()+next_filter.start() if next_filter else len(text)]
-
-
-def _tc_text_index(text):
-    """Split tc -s filter dump once; keep every candidate, including duplicates."""
-    matches=list(re.finditer(r'^filter protocol ',text,re.M))
-    blocks={}
-    for i,m in enumerate(matches):
-        block=text[m.start():matches[i+1].start() if i+1<len(matches) else len(text)]
-        header=re.match(r'^filter protocol (\S+) pref ([0-9]+) ',block)
-        if header:
-            blocks.setdefault((header[1],int(header[2])),[]).append(block)
-    return blocks
-
-def tc_rate_is_ok(entry,b,iface,direction,port,family,transport,rec,text=None,check_rate=True):
-    if not entry:return False
-    try:
-        if text is None:text=run(['tc','-s','filter','show','dev',iface,'ingress' if direction=='up' else 'egress'])
-        pref=tc_pref(port,family,transport,rec)
-        fragment=_tc_filter_body(text,port,direction,family,transport,pref)
-        if not fragment:return False
-        field='dst_port' if direction=='up' else 'src_port'
-        expected_type='ipv4' if family==4 else 'ipv6'
-        lines=[l.strip() for l in fragment.splitlines() if l.strip()]
-        index=next((i for i,l in enumerate(lines) if l.startswith('action order ')),None)
-        if index is None:return False
-        before=lines[:index]
-        expected=[f'eth_type {expected_type}',f'ip_proto {transport}',f'{field} {port}','skip_hw']
-        if before not in (expected,expected+['not_in_hw']):return False
-        actions=[l for l in lines if l.startswith('action order ')]
-        if len(actions)!=1:return False
-        line=actions[0]
-        # Crucial: all FOUR flowers per direction must reference the exact SAME action index.
-        police=re.search(r'^action order 1:\s+police\s+0x([0-9a-fA-F]+)\s+',line)
-        if not police or int(police.group(1),16)!=tc_police_index(port,direction):return False
-        rm=re.search(r'\brate\s+([0-9]+(?:\.[0-9]+)?)\s*([kKmMgGtT]?)bit\b',line)
-        if not rm:return False
-        mult={'':1,'k':1000,'m':1000000,'g':1000000000,'t':1000000000000}[rm.group(2).lower()]
-        actual=Decimal(rm.group(1))*mult
-        desired=Decimal(b*8)
-        if check_rate and abs(actual-desired)>max(Decimal(1000),desired*Decimal('0.0005')):return False
-        bm=re.search(r'\bburst\s+([0-9]+(?:\.[0-9]+)?)([kKmMgG]?)b\b',line)
-        if not bm:return False
-        actual_burst=_quantity_bytes(bm.group(1),bm.group(2))
-        desired_burst=Decimal(tc_burst_kb(b,direction)*1024)
-        if check_rate and abs(actual_burst-desired_burst)>max(Decimal(256),desired_burst*Decimal('0.05')):return False
-        if not re.search(r'\baction drop(?:/ok)?(?:\s|$)',line):return False
-        return True
-    except (Error,ValueError,InvalidOperation,TypeError):return False
-
-def tc_index_attached(text,port,direction,family,transport,pref):
-    fragment=_tc_filter_body(text,port,direction,family,transport,pref)
-    if not fragment:return False
-    m=re.search(r'^\s*action order 1:\s+police\s+0x([0-9a-fA-F]+)\b',fragment,re.M)
-    return bool(m and int(m.group(1),16)==tc_police_index(port,direction))
-
-
-def apply_tc(port,rec,iface):
-    tc_prepare(iface)
-    rows={d:tc_filters(iface,d) for d in ('ingress','egress')}
-    plan=[]
-    for direction in CHAIN:
-        tcdir='ingress' if direction=='up' else 'egress'
-        for family in FAMILIES:
-            for transport in TRANSPORTS:
-                pref=tc_pref(port,family,transport,rec)
-                if pref in _used_tc_prefs(rows[tcdir],port,direction,family,transport):
-                    raise Error(f'{port}: {tcdir} pref={pref} 包含外部规则，拒绝修改')
-                old=tc_find(iface,port,direction,family,transport,rec,rows[tcdir])
-                plan.append((direction,tcdir,family,transport,pref,old))
-    # Create the shared policer on the first flower; the other three share it.
-    # On Debian 12, its last reference can survive all flower deletions as
-    # ref=1 bind=0. Only GC this exact previously verified index once unbound.
-    for direction in CHAIN:
-        tcdir='ingress' if direction=='up' else 'egress'
-        theirs=[p for p in plan if p[0]==direction]
-        existing=[p for p in theirs if p[5] is not None]
-        text=run(['tc','-s','filter','show','dev',iface,tcdir]) if existing else ''
-        if rec[direction]>0 and len(existing)==len(theirs):
-            if all(tc_rate_is_ok(old,rec[direction],iface,direction,port,f,t,rec,text)
-                   for _,_,f,t,_,old in theirs):continue
-        index=tc_police_index(port,direction)
-        # Check every old slot before deletion; never adopt foreign bindings.
-        for _,_,family,transport,pref,old in existing:
-            if not tc_index_attached(text,port,direction,family,transport,pref):
-                raise Error(f'{port}: {tcdir} {transport}/IPv{family} police index 不属于本模块，拒绝删除')
-        if rec[direction]>0 and len(existing)==len(theirs):
-            # Live rate changes must not detach the four sharing filters.
-            # Count all global bindings: a foreign fifth binding forbids replacement.
-            block=tc_action_block(index)
-            counts=re.search(r'\bref\s+([0-9]+)\s+bind\s+([0-9]+)\b',block or '')
-            if (not counts or int(counts[2])!=4 or int(counts[1]) not in (4,5)
-                or not all(tc_rate_is_ok(old,rec[direction],iface,direction,port,f,t,
-                                        rec,text,check_rate=False)
-                           for _,_,f,t,_,old in theirs)):
-                raise Error(f'{port}: {direction} action 归属/绑定异常，拒绝原位改速')
-            run(['tc','actions','replace','action','police','rate',f'{rec[direction]*8}bit',
-                 'burst',f'{tc_burst_kb(rec[direction],direction)}k','conform-exceed','drop/ok',
-                 'index',str(index),'skip_hw'])
-            continue
-        if not existing and tc_action_exists(index):
-            raise Error(f'{port}: tc police index {index} 已被占用，拒绝覆盖')
-        if existing:
-            block=tc_action_block(index)
-            counts=re.search(r'\bref\s+([0-9]+)\s+bind\s+([0-9]+)\b',block or '')
-            if (not counts or int(counts[2])!=len(existing)
-                or int(counts[1]) not in (len(existing),len(existing)+1)):
-                raise Error(f'{port}: police index 存在未知引用；保留过滤器，拒绝删除')
-        for _,_,family,transport,pref,old in existing:
-            run(['tc','filter','del','dev',iface,tcdir,'protocol',tc_protocol(family),
-                 'pref',str(pref),'handle',f'0x{tc_handle(port):x}','flower'])
-        # The policer can legitimately outlive all four flower filters.
-        # Never delete an index belonging to somebody else: all former slots
-        # were verified as ours, and only ref=1/bind=0 may be collected.
-        if existing:
-            tc_gc_unbound_police(port,index)
-        if rec[direction]==0:continue
-        kb=tc_burst_kb(rec[direction],direction)
-        for n,(_,_,family,transport,pref,_) in enumerate(theirs):
-            field='dst_port' if direction=='up' else 'src_port'
-            cmd=['tc','filter','add','dev',iface,tcdir,'protocol',tc_protocol(family),
-                 'pref',str(pref),'handle',f'0x{tc_handle(port):x}',
-                 'flower','skip_hw','ip_proto',transport,field,str(port),
-                 'action','police']
-            if n==0:
-                # Kernel atomically creates the policer and attaches filter 1.
-                # skip_hw applies to both flower and action to avoid mismatch.
-                cmd.extend(['rate',f'{rec[direction]*8}bit','burst',f'{kb}k',
-                            'conform-exceed','drop/ok','index',str(index),'skip_hw'])
-            else:cmd.extend(['index',str(index)])
-            run(cmd)
-
-
-def tc_action_block(index):
-    """Return the exact global tc police entry for an action index, if any."""
-    output=run(['tc','-s','actions','ls','action','police'])
-    heads=list(re.finditer(r'^\s*action order [0-9]+:\s+police\s+0x([0-9a-f]+)\b',
-                           output,re.I|re.M))
-    matches=[i for i,m in enumerate(heads) if int(m.group(1),16)==index]
-    if len(matches)>1:raise Error(f'tc police index {index} 存在重复输出，拒绝修改')
-    if not matches:return None
-    m=heads[matches[0]]
-    following=heads[matches[0]+1].start() if matches[0]+1<len(heads) else len(output)
-    return output[m.start():following]
-
-
-def tc_action_exists(index):
-    return tc_action_block(index) is not None
-
-
-def tc_gc_unbound_police(port,index):
-    """Wait for tc's deferred flower-action releases; GC only a truly unbound owned index.
-
-    Linux may briefly report ref=1/bind=1 after the fourth flower is deleted.
-    Do not mistake that transient state for a permanent foreign binding.  A
-    STILL-bound action is never force-deleted, even if the timeout expires.
-    """
-    deadline=time.monotonic()+12
-    removed=False
-    while True:
-        block=tc_action_block(index)
-        if block is None:return
-        counts=re.search(r'\bref\s+([0-9]+)\s+bind\s+([0-9]+)\b',block)
-        if not counts:raise Error(f'{port}: police index {index} 缺少 ref/bind，拒绝删除')
-        refs,binds=map(int,counts.groups())
-        if (not re.search(r'\baction\s+drop\b',block) or
-                not re.search(r'^\s*skip_hw\s*$',block,re.M)):
-            raise Error(f'{port}: police index {index} 属性异常，拒绝删除')
-        if not removed and refs==1 and binds==0:
-            # Only this verified, now-unbound index may be deleted; no global flush.
-            run(['tc','actions','delete','action','police','index',str(index)])
-            removed=True
-            continue
-        if time.monotonic()>=deadline:
-            raise Error(f'{port}: police index {index} 等待解绑/回收超时(ref={refs},bind={binds})；'
-                        '未强制删除，请检查 tc 引用')
-        time.sleep(0.25)
-
-
-def _tc_pref_groups(rows):
-    """Parse priorities once for a snapshot without discarding duplicate slots."""
-    groups={}
-    for row in rows:
-        try:pref=int(row['pref'])
-        except (ValueError,TypeError,KeyError):continue
-        if 1<=pref<=65535:groups.setdefault(pref,[]).append(row)
-    return groups
-
-
-def tc_snapshot(iface):
-    # One coherent read pass per audit/watch invocation, not per customer port.
-    qdiscs=tc_qdiscs(iface)
-    rows={d:tc_filters(iface,d) for d in ('ingress','egress')}
-    text={d:run(['tc','-s','filter','show','dev',iface,d]) for d in ('ingress','egress')}
-    return {'qdiscs':qdiscs,'rows':rows,'text':text,
-            'pref_groups':{d:_tc_pref_groups(rows[d]) for d in rows},
-            'text_index':{d:_tc_text_index(text[d]) for d in text}}
-
-def tc_ok(port,rec,iface,snap=None):
-    try:
-        if 'clsact' not in {e.get('kind') for e in (snap['qdiscs'] if snap else tc_qdiscs(iface))}:return False
-        for direction in CHAIN:
-            tcdir='ingress' if direction=='up' else 'egress'
-            rows=snap['rows'][tcdir] if snap else tc_filters(iface,tcdir)
-            groups=snap.get('pref_groups',{}).get(tcdir) if snap else None
-            if groups is None:groups=_tc_pref_groups(rows)
-            targets=[]
-            for family in FAMILIES:
-                for transport in TRANSPORTS:
-                    pref=tc_pref(port,family,transport,rec)
-                    slot_rows=groups.get(pref,[])
-                    if slot_rows:
-                        # Same foreign-slot rule as _used_tc_prefs, but O(1)
-                        # lookup instead of rebuilding all preferences 8x/port.
-                        details=[r for r in slot_rows if isinstance(r.get('options'),dict)]
-                        if not details or not all(_tc_slot_owned(r,port,direction,family,transport)
-                                                   for r in details):return False
-                    entry=tc_find(iface,port,direction,family,transport,rec,slot_rows,
-                                  strict=rec[direction]>0)
-                    targets.append((family,transport,entry))
-            if rec[direction]==0:
-                if any(entry for _,_,entry in targets) or tc_action_exists(tc_police_index(port,direction)):
-                    return False
-                continue
-            if not all(entry for _,_,entry in targets):return False
-            text=(snap.get('text_index',{}).get(tcdir,snap['text'][tcdir])
-                  if snap else run(['tc','-s','filter','show','dev',iface,tcdir]))
-            if not all(tc_rate_is_ok(entry,rec[direction],iface,direction,port,family,transport,rec,text)
-                       for family,transport,entry in targets):return False
-        return True
-    except Error:return False
-
-def apply(port,rec,config,*,watch_rows=None,damaged_siblings=False):
-    # Fail BEFORE any nft/tc mutation if a damaged sibling makes slot ownership
-    # unknowable. Existing valid slots are handled by ensure_tc_prefs below.
-    if damaged_siblings and (watch_rows is None or watch_rows.get(port) is not rec):
-        raise Error(f'{port}: 缺少可信的 watchdog 端口快照，拒绝修改限速规则')
-    if damaged_siblings and config.get('tc_enabled') and 'tc_prefs' not in rec:
-        raise Error(f'{port}: 其他端口配置损坏，拒绝分配新的 tc pref；修复配置后重试')
-    if rec['down']>0 and not config.get('tc_enabled'):
-        raise Error('UDP/TCP 下载限速必须使用 tc egress；不可采用 nft-only，以免本地发送程序收到 EPERM')
-    if not nft_ok(port,rec):apply_nft(port,rec)
-    if config.get('tc_enabled'):
-        ensure_tc_prefs(port,rec,config['iface'],watch_rows=watch_rows,
-                        damaged_siblings=damaged_siblings)
-        if not tc_ok(port,rec,config['iface']):
-            apply_tc(port,rec,config['iface'])
-            if not tc_ok(port,rec,config['iface']):
-                raise Error(f'{port} 双层限速尚未通过完整审计，保留 pending 状态供修复')
-
-
-def commit(port,up,down,config,deleting=False,auto=None):
-    old=read_json(port_file(port),default={})
-    rec={'port':port,'up':up,'down':down,'updated':int(time.time()),
-         'pending':True,'deleting':deleting}
-    if 'tc_prefs' in old:rec['tc_prefs']=old['tc_prefs']
-    if auto is not None:
-        rec['auto']=auto
-        reset_auto_boot(rec,boot_id())
-    validate_record(port,rec)
-    if down>0 and not config.get('tc_enabled'):
-        raise Error('下载/自动限速需要 tc；未修改已保存配置')
-    volatile_clear(port)
-    write_json(port_file(port),rec)
-    finish_apply(port,rec,config)
-
-
-# Durable config, active target and phase/deadline live in the port record.
-# Sampler observations are cached under /run/portbw/auto to avoid disk churn.
-# During hold the deadline rolls forward only under sustained saturation / drops.
-# Checkpoints to durable storage are batched, with a final checkpoint at idle.
-# Older static records need no migration; corrupt state is not guessed.
-AUTO_VERSION=1
-# Do not trust sub-half-second measurements or long averaged windows.
-MIN_SAMPLE=0.5
-MAX_SAMPLE_GAP=75.0
-FAST_MAX_SAMPLE_GAP=8.0
-# TCP adapts to tc police; the old 60% base-rate threshold is unreachable
-# after a 100 -> 20 Mbps transition. Use saturation and drop pressure instead.
-ROLLING_NEAR_LIMIT_BP=8500  # 85% of the *limited* rate, conservative lower bound
-ROLLING_DROP_FLOOR_BP=2000  # 20% of limited rate for meaningful drop pressure
-ROLLING_DROP_PPS=3          # sustained overlimits/drops per second
-ROLLING_CONFIRM_SECONDS=2.0
-# Monitoring at 100% with exact every-tick threshold misses sustained,
-# packetized TCP pressure (Helan: alternating ~9/11 Mbps at a 10 Mbps cap).
-# Require each sample to show >=85% of the REQUESTED trigger threshold,
-# and the full continuous candidate window to average >=100% of it.
-# This is not a lower auto-trigger threshold: both conditions are mandatory.
-MONITOR_ACTIVE_BP=8500
-
-
-
-def max_sample_gap(options):
-    # Preserve original tolerance for legacy >=60s policies. For short
-    # thresholds a long averaged interval is not evidence of uninterrupted
-    # second-level load; reject it and build a new sampling baseline.
-    after=options['after']
-    return MAX_SAMPLE_GAP if after>=60 else max(FAST_MAX_SAMPLE_GAP, min(MAX_SAMPLE_GAP, after*1.5))
-MAX_QUERY_TIME=2.0
-MAX_DURATION=30*86400
-
-
-def boottime():
+def locked(name='lock', nonblocking=False):
+    RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (RUN / name).open('a') as file:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+        except BlockingIOError as exc:
+            raise Error('已有 portbw 看门狗正在运行') from exc
+        yield
+
+
+def clock():
     return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
-def boot_id():
-    value=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-    if not re.fullmatch(r'[0-9a-f-]{36}',value):raise Error('无法取得可信 boot_id')
-    return value
+def ifb_name(port, direction):
+    return f'pbwt{direction[0]}{port}'
 
 
-def finite_number(value):
-    return type(value) in (int,float) and math.isfinite(value) and value>=0
+def marker(port, direction):
+    return f'portbw-tbf:1:{port}:{direction}'
 
 
-def duration(value,minimum=1):
-    m=re.fullmatch(r'([0-9]+)(s|m|h|d)',str(value))
-    if not m:raise Error('时间必须是整数加 s/m/h/d，例如 60s、10m、2h')
-    seconds=int(m[1])*{'s':1,'m':60,'h':3600,'d':86400}[m[2]]
-    if not minimum<=seconds<=MAX_DURATION:
-        raise Error(f'时间必须在 {minimum}~{MAX_DURATION} 秒之间')
+def filter_handle(port):
+    return 0x20000 + int(port)
+
+
+def filter_cookie(port, direction, pref):
+    # The kernel keeps the action cookie when an IFB disappears. That lets
+    # repair distinguish our detached redirects from unrelated rules.
+    return (b'pbwt' + int(port).to_bytes(2, 'big')
+            + bytes((DIRS.index(direction), pref - MATCHES[0][0]))).hex()
+
+
+def bucket(rate):
+    # A large bucket at very low rates can overflow tc's transmit-time field.
+    return max(2048, min(96 * 1024, rate // 8), (rate + 7999) // 8000)
+
+
+def queue_capacity(rate):
+    return bucket(rate) + (rate // 8) * LATENCY // 1_000_000
+
+
+def links():
+    return {row['ifname']: row for row in query('ip', '-d', '-j', 'link', 'show')}
+
+
+def qdiscs():
+    return query('tc', '-s', '-j', 'qdisc', 'show')
+
+
+def roots(rows):
+    return {row['dev']: row for row in rows if row.get('root')}
+
+
+def matches_shape(root, rate, latency=LATENCY):
+    if root.get('kind') != 'tbf' or root.get('handle') != '1:':
+        return False
+    opts = root.get('options', {})
+    burst = bucket(rate)
+    # tc reconstructs the burst size from scheduler ticks and rounds it down.
+    return (opts.get('rate') == rate // 8
+            and abs(opts.get('burst', -1) - burst) <= max(8, burst // 1000)
+            and abs(opts.get('lat', -1) - latency) <= 100)
+
+
+def overlaps_earlier_filter(row, port, direction):
+    options = row['options']
+    actions = options.get('actions', [])
+    if row.get('kind') in ('flower', 'matchall') and not options.get('in_hw') and len(actions) == 1:
+        action = actions[0]
+        if (action.get('kind') == 'gact' and action.get('control_action') == {'type': 'continue'}
+                and action.get('prob', {}).get('random_type') in (None, 'none')):
+            return False
+    keys = options.get('keys', {}) if row.get('kind') == 'flower' else {}
+    field = FIELD[direction]
+    match_port = keys.get(field)
+    if field + '_mask' not in keys:
+        if isinstance(match_port, int) and match_port != int(port):
+            return False
+        if isinstance(match_port, dict):
+            first, last = match_port.get('start'), match_port.get('end')
+            if (isinstance(first, int) and isinstance(last, int) and 0 <= first <= last <= 65535
+                    and not first <= int(port) <= last):
+                return False
+    return any(row['pref'] <= pref and row.get('protocol') in (family, 'all')
+               and keys.get('ip_proto') in (None, proto) for pref, family, proto in MATCHES)
+
+
+class Kernel:
+    def __init__(self, iface, prepare=False):
+        self.iface = iface
+        self.links = links()
+        if iface not in self.links:
+            raise Error(f'网卡不存在: {iface}')
+        q = qdiscs()
+        self.roots = roots(q)
+        self.clsact = any(r.get('dev') == iface and r['kind'] == 'clsact' for r in q)
+        if prepare and not self.clsact:
+            command('tc', 'qdisc', 'add', 'dev', iface, 'clsact')
+            self.clsact = True
+        self.filters = {d: self.read_filters(d) if self.clsact else [] for d in DIRS}
+
+    def read_filters(self, direction):
+        return [r for r in query('tc', '-j', 'filter', 'show', 'dev', self.iface, HOOK[direction])
+                if 'options' in r]
+
+    def device(self, port, direction):
+        name = ifb_name(port, direction)
+        row = self.links.get(name)
+        if row and (row.get('ifalias') != marker(port, direction)
+                    or row.get('linkinfo', {}).get('info_kind') != 'ifb'):
+            raise Error(f'设备名已被占用: {name}')
+        return row
+
+    def rules(self, port, direction, installing=False):
+        existing = {}
+        expected = {pref: (family, proto) for pref, family, proto in MATCHES}
+        for row in self.filters[direction]:
+            slot = row.get('pref')
+            if row.get('chain', 0) != 0:
+                continue
+            opts = row['options']
+            owned_slot = slot in expected and opts.get('handle') == filter_handle(port)
+            if installing and not owned_slot and overlaps_earlier_filter(row, port, direction):
+                raise Error(f'{self.iface} {HOOK[direction]} 优先级 {slot} 的 tc 规则可能挡住端口 {port} 限速')
+            if slot not in expected:
+                continue
+            family, proto = expected[slot]
+            if opts.get('handle') != filter_handle(port):
+                if installing and (row.get('kind') != 'flower' or row.get('protocol') != family):
+                    raise Error(f'{self.iface} {HOOK[direction]} 优先级 {slot} 被占用')
+                continue
+            keys = {'eth_type': 'ipv4' if family == 'ip' else 'ipv6',
+                    'ip_proto': proto, FIELD[direction]: int(port)}
+            actions = opts.get('actions', [])
+            expected_action = {'kind': 'mirred', 'mirred_action': 'redirect',
+                               'direction': 'egress', 'control_action': {'type': 'stolen'},
+                               'cookie': filter_cookie(port, direction, slot)}
+            dest = actions[0].get('to_dev') if actions else None
+            name = ifb_name(port, direction)
+            if (row.get('kind') != 'flower' or row.get('protocol') != family
+                    or opts.get('keys') != keys or not opts.get('skip_hw') or len(actions) != 1
+                    or any(actions[0].get(k) != v for k, v in expected_action.items())
+                    or dest not in (name, '*') or slot in existing):
+                raise Error(f'端口 {port} 的 {direction} 过滤规则冲突，未覆盖')
+            existing[slot] = dest == name
+        return existing
+
+    def check_rate(self, rate):
+        mtu = self.links[self.iface]['mtu']
+        if rate and bucket(rate) < mtu + 64:
+            raise ShapeError(f'{mbps(rate)} Mbps 的队列无法容纳 {self.iface} 的 MTU {mtu}')
+
+    def configure(self, port, direction, rate, latency=LATENCY):
+        name = ifb_name(port, direction)
+        device = self.device(port, direction)
+        existing = self.rules(port, direction, installing=bool(rate))
+        args = ('dev', self.iface, HOOK[direction])
+        handle = hex(filter_handle(port))
+        if not rate:
+            for pref, family, _ in MATCHES:
+                if pref in existing:
+                    command('tc', 'filter', 'del', *args, 'protocol', family,
+                            'pref', str(pref), 'handle', handle, 'flower')
+            if device:
+                command('ip', 'link', 'del', 'dev', name)
+            return
+        if not self.clsact:
+            raise Error(f'{self.iface} 缺少 clsact')
+        self.check_rate(rate)
+        if not device:
+            command('ip', 'link', 'add', 'name', name, 'type', 'ifb')
+            try:
+                command('ip', 'link', 'set', 'dev', name, 'alias', marker(port, direction))
+            except Error:
+                command('ip', 'link', 'del', 'dev', name)
+                raise
+        mtu = self.links[self.iface]['mtu']
+        if not device or 'UP' not in device.get('flags', []) or device.get('mtu') != mtu:
+            command('ip', 'link', 'set', 'dev', name, 'mtu', str(mtu), 'up')
+        root = self.roots.get(name, {})
+        if not matches_shape(root, rate, latency):
+            operation = 'change' if root.get('kind') == 'tbf' and root.get('handle') == '1:' else 'replace'
+            command('tc', 'qdisc', operation, 'dev', name, 'root', 'handle', '1:', 'tbf',
+                    'rate', f'{rate}bit', 'burst', str(bucket(rate)), 'latency', f'{latency}us')
+            rows = query('tc', '-j', 'qdisc', 'show', 'dev', name, 'root')
+            if not any(matches_shape(row, rate, latency) for row in rows if row.get('root')):
+                raise ShapeError(f'{name} 的内核队列无法应用 {mbps(rate)} Mbps 和预期缓冲参数')
+        for pref, family, proto in MATCHES:
+            if not existing.get(pref, False):
+                operation = 'replace' if pref in existing else 'add'
+                command('tc', 'filter', operation, *args, 'protocol', family, 'pref', str(pref),
+                        'handle', handle, 'flower', 'skip_hw', 'ip_proto', proto,
+                        FIELD[direction], port, 'action', 'mirred', 'egress', 'redirect', 'dev', name,
+                        'cookie', filter_cookie(port, direction, pref))
+
+    def healthy(self, port, direction, rate, latency=LATENCY):
+        device = self.device(port, direction)
+        rules = self.rules(port, direction, installing=bool(rate))
+        if not rate:
+            return not device and not rules
+        return (bool(device) and 'UP' in device.get('flags', [])
+                and device.get('mtu') == self.links[self.iface]['mtu'] and len(rules) == len(MATCHES)
+                and all(rules.values())
+                and matches_shape(self.roots.get(ifb_name(port, direction), {}), rate, latency))
+
+
+class Load:
+    """Accumulate qualified seconds over a bounded moving window."""
+
+    def __init__(self, seconds, gap=3.3):
+        self.seconds = seconds
+        self.span = seconds + min(6, seconds / 5)
+        self.gap = gap
+        self.samples = deque()
+        self.last_active = None
+
+    def add(self, start, end, active):
+        if active:
+            if self.last_active is not None and start - self.last_active > self.gap:
+                self.samples.clear()
+            self.samples.append((start, end))
+            self.last_active = end
+        elif self.last_active is not None and end - self.last_active > self.gap:
+            self.samples.clear()
+            self.last_active = None
+        cutoff = end - self.span
+        while self.samples and self.samples[0][1] <= cutoff:
+            self.samples.popleft()
+        return sum(b - max(a, cutoff) for a, b in self.samples)
+
+
+class Saturation:
+    """Measure average rate and queue pressure across the same time window."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+        self.samples = deque()
+        self.bits = 0.0
+        self.pressured = 0.0
+        self.last_busy = None
+
+    def add(self, start, end, wire, pressure, base):
+        busy = pressure and wire >= base * .5
+        if self.last_busy is not None and (start if busy else end) - self.last_busy > 3.3:
+            self.samples.clear()
+            self.bits = self.pressured = 0.0
+            self.last_busy = None
+        if busy:
+            self.last_busy = end
+        if self.last_busy is None:
+            return 0, None, False
+        elapsed = end - start
+        self.samples.append((start, end, wire, busy))
+        self.bits += elapsed * wire
+        self.pressured += elapsed * busy
+        cutoff = end - self.seconds
+        while self.samples[0][1] <= cutoff:
+            a, b, rate, had_pressure = self.samples.popleft()
+            self.bits -= (b - a) * rate
+            self.pressured -= (b - a) * had_pressure
+        a, _, rate, had_pressure = self.samples[0]
+        trim = max(0, cutoff - a)
+        duration = end - max(a, cutoff)
+        average = (self.bits - trim * rate) / duration
+        ready = (a <= cutoff and busy and average >= base * .95
+                 and self.pressured - trim * had_pressure >= self.seconds * .8)
+        return duration, average, ready
+
+
+def mode(policy, state):
+    return state.get('phase', 'monitor') if policy.get('auto') else 'static'
+
+
+def target(policy, direction, state):
+    return (policy['auto']['limit'][direction] if mode(policy, state) == 'hold'
+            else policy['base'][direction])
+
+
+def shaping_latency(policy, direction, state):
+    if mode(policy, state) != 'hold' or 'queue_settle_until' not in state:
+        return LATENCY
+    rate = policy['auto']['limit'][direction]
+    previous_capacity = queue_capacity(policy['base'][direction])
+    if previous_capacity <= queue_capacity(rate):
+        return LATENCY
+    latency = (previous_capacity - bucket(rate)) * 1_000_000 // (rate // 8)
+    return min(latency, MAX_TRANSITION_LATENCY)
+
+
+def runtime():
+    r = read(RUN / 'status.json', {})
+    return r.get('ports', {}) if r.get('boot') == BOOT else {}
+
+
+def save_runtime(info):
+    save(RUN / 'status.json', {'boot': BOOT, 'ports': info})
+
+
+def status_for(info, port, policy):
+    current = info.get(port, {})
+    if current.get('revision') != policy['revision']:
+        current = {'revision': policy['revision'], 'dirs': {d: {} for d in DIRS}}
+        info[port] = current
+    return current['dirs']
+
+
+def finish_deletions(config, info, ports):
+    if ports:
+        for port in ports:
+            del config['ports'][port]
+            info.pop(port, None)
+        save(STATE, config, durable=True)
+
+
+class Watcher:
+    def __init__(self):
+        self.streams = {}
+        self.next_audit = 0
+
+    def run(self, config, info):
+        now = clock()
+        policies = config['ports']
+        for port in set(info) - policies.keys():
+            info.pop(port)
+        current = roots(qdiscs())
+        check_all = now >= self.next_audit
+        if check_all:
+            self.next_audit = now + 10
+        kernel = None
+        selected = set()
+        deleted = []
+        for port, policy in policies.items():
+            statuses = status_for(info, port, policy)
+            deleting = not any(policy['base'].values())
+            for direction in DIRS:
+                state = statuses[direction]
+                rate = target(policy, direction, state)
+                q = current.get(ifb_name(port, direction), {})
+                key = (port, direction, policy['revision'])
+                selected.add(key)
+                try:
+                    settle = state.get('queue_settle_until')
+                    if settle is not None and now >= settle and (
+                            q.get('backlog', 0) <= queue_capacity(rate)
+                            or now >= settle + QUEUE_SETTLE_MAX_SECONDS - QUEUE_SETTLE_SECONDS):
+                        state.pop('queue_settle_until')
+                        save_runtime(info)
+                    latency = shaping_latency(policy, direction, state)
+                    shape_ok = not rate or matches_shape(q, rate, latency)
+                    if state.get('invalid_shape') == [rate, latency] and not shape_ok:
+                        continue
+                    if deleting or check_all or not shape_ok or 'invalid_shape' in state:
+                        if kernel is None:
+                            kernel = Kernel(config['iface'], prepare=bool(policies))
+                        if not kernel.healthy(port, direction, rate, latency):
+                            kernel.configure(port, direction, rate, latency)
+                            self.streams.pop(key, None)
+                            state['error'] = None
+                            continue
+                        state.pop('invalid_shape', None)
+                        state['error'] = None
+                    if deleting or state.get('error'):
+                        continue
+                    change = self.measure(policy, direction, state, key, q, now)
+                    if change:
+                        new_rate = target(policy, direction, state)
+                        if new_rate < rate:
+                            state['queue_settle_until'] = now + QUEUE_SETTLE_SECONDS
+                        else:
+                            state.pop('queue_settle_until', None)
+                        rate = new_rate
+                        latency = shaping_latency(policy, direction, state)
+                        # Persist the transition before changing the rate. A restarted
+                        # watchdog reconciles the pending rate against the same state.
+                        save_runtime(info)
+                        Kernel(config['iface']).configure(port, direction, rate, latency)
+                        print(f'{port} {direction}: {change}', flush=True)
+                except Error as exc:
+                    if state.get('error') != str(exc):
+                        print(f'{port} {direction}: {exc}', file=sys.stderr, flush=True)
+                    state['error'] = str(exc)
+                    if isinstance(exc, ShapeError):
+                        state['invalid_shape'] = [rate, latency]
+                    self.streams.pop(key, None)
+            if deleting and all(not status.get('error') for status in statuses.values()):
+                deleted.append(port)
+        finish_deletions(config, info, deleted)
+        self.streams = {k: v for k, v in self.streams.items() if k in selected}
+        save_runtime(info)
+
+    def measure(self, policy, direction, state, key, queue, now):
+        settings = policy.get('auto')
+        stream = self.streams.setdefault(key, {})
+        before = stream.get('last')
+        count = tuple(queue.get(name, 0) for name in ('bytes', 'overlimits', 'drops'))
+        stream['last'] = (now, *count)
+        mode_now = mode(policy, state)
+        if before is None:
+            valid = False
+        else:
+            start, *previous = before
+            elapsed = now - start
+            valid = 0.5 <= elapsed <= 2.5 and all(a >= b for a, b in zip(count, previous))
+        wire = (count[0] - previous[0]) * 8 / elapsed if valid else 0
+        pressure = (count[1] - previous[1]) / elapsed >= 3 if valid else False
+        state.update(mbps=round(wire/1e6, 3) if valid else None, drops=count[2],
+                     backlog=queue.get('backlog', 0), seconds=0)
+        state.pop('window_mbps', None)
+        if not settings:
+            return None
+        if mode_now == 'hold':
+            reduced = settings['limit'][direction]
+            if valid and (wire >= reduced * .85 or (wire >= reduced * .20 and pressure)):
+                state['until'] = now + settings['hold']
+            if now >= state['until']:
+                cooldown = settings['cooldown']
+                state.update(phase='cooldown' if cooldown else 'monitor', until=now+cooldown)
+                stream.pop('load', None)
+                return f'恢复基础速度 {mbps(policy["base"][direction])} Mbps'
+            return None
+        if mode_now == 'cooldown' and now < state['until']:
+            return None
+        if mode_now == 'cooldown':
+            state.update(phase='monitor', until=None)
+            return None
+        if not valid:
+            stream.pop('load', None)
+            return None
+        base = policy['base'][direction]
+        trigger = settings['trigger_bp']
+        load = stream.get('load')
+        if trigger == 10000:
+            if load is None:
+                stream['load'] = load = Saturation(settings['after'])
+            qualified, average, ready = load.add(start, now, wire, pressure, base)
+            if average is not None:
+                state['window_mbps'] = round(average / 1e6, 3)
+        else:
+            active = wire * 10000 >= base * trigger
+            if load is None:
+                stream['load'] = load = Load(settings['after'])
+            qualified = load.add(start, now, active)
+            ready = active and qualified >= settings['after']
+        state['seconds'] = round(qualified, 2)
+        if ready:
+            state.update(phase='hold', until=now+settings['hold'], seconds=0)
+            stream.pop('load', None)
+            return f'自动降速 {mbps(settings["limit"][direction])} Mbps'
+        return None
+
+
+def rate_argument(text):
+    try:
+        rate = Decimal(text) * 1_000_000
+    except DecimalException as exc:
+        raise argparse.ArgumentTypeError('速度须为 Mbps 数字') from exc
+    if (not rate.is_finite() or rate < 0 or rate > 100_000_000_000
+            or rate % 8 or (rate and rate < 1000)):
+        raise argparse.ArgumentTypeError('速度须为 0 或 0.001–100000 Mbps，且可换算为整数字节/秒')
+    return int(rate)
+
+
+def mbps(bits):
+    return f'{Decimal(bits)/1_000_000:f}'.rstrip('0').rstrip('.') if bits % 1_000_000 else str(bits//1_000_000)
+
+
+def port_argument(text):
+    if not re.fullmatch(r'[0-9]{1,5}', text) or not 1 <= int(text) <= 65535:
+        raise argparse.ArgumentTypeError('端口须为 1–65535')
+    return str(int(text))
+
+
+def time_argument(text):
+    m = re.fullmatch(r'([0-9]{1,8})([smhd])', text)
+    if not m:
+        raise argparse.ArgumentTypeError('时间须带 s、m、h 或 d')
+    seconds = int(m[1]) * {'s': 1, 'm': 60, 'h': 3600, 'd': 86400}[m[2]]
+    if seconds > 30*86400:
+        raise argparse.ArgumentTypeError('最长 30 天')
     return seconds
 
 
-def auto_options(args):
-    base={d:rate_bytes(getattr(args,d)) for d in CHAIN}
-    limited={d:rate_bytes(getattr(args,'auto_'+d)) for d in CHAIN}
-    try:trigger=Decimal(str(args.trigger))
-    except InvalidOperation as e:raise Error('trigger 必须为数字') from e
-    if not trigger.is_finite() or not 0<trigger<=100:raise Error('trigger 必须大于 0 且 <=100')
-    # Fixed precision keeps config validation and threshold arithmetic exact.
-    if trigger*100!=int(trigger*100):raise Error('trigger 最多两位小数')
-    for d in CHAIN:
-        if not 0<limited[d]<base[d]:raise Error('自动模式两方向必须满足 0 < 降速值 < 基础速度')
-    return {'version':AUTO_VERSION,'base':base,'limited':limited,'trigger_bp':int(trigger*100),
-            'after':duration(args.after,1),'hold':duration(args.hold),
-            'cooldown':duration(args.cooldown,0)}
-
-
-def empty_direction():
-    return {'phase':'monitor','until':None,'high_since':None,'progress':0.0,
-            'monitor_start_bytes':None,
-            'last':None,'mbps':None,'lower_mbps':None,'reason':'等待两个有效采样',
-            'busy_since':None,'last_busy_at':None}
-
-
-def reset_auto_boot(rec,identity):
-    rec.update(rec['auto']['base'])
-    rec['runtime']={'boot_id':identity,'checked_at':None,
-                    'dirs':{d:empty_direction() for d in CHAIN}}
-    rec['pending']=True
-
-
-def validate_record(port,rec):
-    def bad():raise Error(f'{port}: 端口配置/自动状态损坏，拒绝猜测或放宽限速')
-    if not isinstance(rec,dict) or type(rec.get('port')) is not int or rec['port']!=port:bad()
-    for d in CHAIN:
-        b=rec.get(d)
-        if type(b) is not int or not (b==0 or 1500<=b<=12500000000):bad()
-    for key in ('pending','deleting'):
-        if key in rec and type(rec[key]) is not bool:bad()
-    if 'tc_prefs' in rec:
-        prefs=rec['tc_prefs']
-        if (not isinstance(prefs,dict) or set(prefs)!={tc_slot_key(f,t) for f in FAMILIES for t in TRANSPORTS}
-            or any(type(v) is not int or not 1<=v<=65535 for v in prefs.values())
-            or len(set(prefs.values()))!=4):bad()
-    if rec.get('deleting') and (rec['up'] or rec['down'] or 'auto' in rec):bad()
-    if 'auto' not in rec:
-        if 'runtime' in rec:bad()
-        return
-    a=rec['auto'];rt=rec.get('runtime')
-    if (not isinstance(a,dict) or type(a.get('version')) is not int or a['version']!=AUTO_VERSION
-        or type(a.get('trigger_bp')) is not int or not 1<=a['trigger_bp']<=10000):bad()
-    for k,minimum in (('after',1),('hold',1),('cooldown',0)):
-        if type(a.get(k)) is not int or not minimum<=a[k]<=MAX_DURATION:bad()
-    for k in ('base','limited'):
-        if not isinstance(a.get(k),dict) or set(a[k])!=set(CHAIN):bad()
-        if any(type(v) is not int or not 1500<=v<=12500000000 for v in a[k].values()):bad()
-    if any(a['limited'][d]>=a['base'][d] for d in CHAIN):bad()
-    if (not isinstance(rt,dict) or not isinstance(rt.get('boot_id'),str)
-        or not re.fullmatch(r'[0-9a-f-]{36}',rt['boot_id'])
-        or not isinstance(rt.get('dirs'),dict) or set(rt['dirs'])!=set(CHAIN)):bad()
-    if 'checked_at' not in rt or (rt['checked_at'] is not None and not finite_number(rt['checked_at'])):bad()
-    for d,s in rt['dirs'].items():
-        if not isinstance(s,dict) or s.get('phase') not in ('monitor','entering','hold','restoring','cooldown'):bad()
-        for key in ('until','high_since','progress','mbps','lower_mbps'):
-            if key not in s or (s[key] is not None and not finite_number(s[key])):bad()
-        if s['progress'] is None or not isinstance(s.get('reason'),str) or 'last' not in s:bad()
-        if s['progress']>a['after'] or (s['phase']!='monitor' and s['high_since'] is not None):bad()
-        # Optional fields preserve existing 5.2.1 per-port records during an upgrade.
-        for k in ('busy_since','last_busy_at'):
-            if k in s and s[k] is not None and not finite_number(s[k]):bad()
-        if s['phase']!='hold' and (s.get('busy_since') is not None or s.get('last_busy_at') is not None):bad()
-        if s['phase'] in ('hold','cooldown') and s['until'] is None:bad()
-        if s['phase'] not in ('hold','cooldown') and s['until'] is not None:bad()
-        if s['phase'] in ('entering','restoring') and not rec.get('pending'):bad()
-        target=a['limited'][d] if s['phase'] in ('entering','hold') else a['base'][d]
-        if rec[d]!=target:bad()
-        last=s.get('last')
-        if last is not None:
-            if not isinstance(last,dict):bad()
-            if any(not finite_number(last.get(k)) for k in ('start','end','birth_lo','birth_hi')):bad()
-            if last['end']<last['start'] or last['birth_hi']<last['birth_lo']:bad()
-            if type(last.get('bytes')) is not int or not 0<=last['bytes']<2**64:bad()
-            # Legacy v5.2.1 snapshots had only the byte counter; rebase safely.
-            for k in ('drops','overlimits'):
-                if k in last and (type(last[k]) is not int or not 0<=last[k]<2**64):bad()
-            if (not isinstance(last.get('generation'),list)
-                or any(type(h) is not int or h<0 for h in last['generation'])):bad()
-        if s['high_since'] is not None and (last is None or s['high_since']>last['end']):bad()
-        # Optional for old durable runtime records: old in-progress windows
-        # are safely restarted, not adopted with fabricated byte anchors.
-        anchor=s.get('monitor_start_bytes')
-        if anchor is not None:
-            if (type(anchor) is not int or not 0<=anchor<2**64
-                or s['phase']!='monitor' or s['high_since'] is None
-                or last is None or anchor>last['bytes']):bad()
-
-
-def volatile_path(port):
-    return VOLATILE/f'{port_num(port)}.json'
-
-
-def volatile_clear(port):
-    # A fresh manual/auto configuration must never reuse an old measurement.
-    volatile_path(port).unlink(missing_ok=True)
-
-
-def volatile_checkpoint(rec):
-    # Only these transitions have a persistent meaning.  A stale /run file
-    # must not override a newer intent (including entering/restoring/pending).
-    return {'updated':rec.get('updated'),
-            'auto':rec['auto'],
-            'dirs':{d:{'phase':rec['runtime']['dirs'][d]['phase'],
-                       'until':rec['runtime']['dirs'][d]['until'],
-                       'target':rec[d]} for d in CHAIN}}
-
-
-def volatile_save(port,rec):
-    if 'auto' not in rec:return
-    write_json(volatile_path(port),{'boot_id':rec['runtime']['boot_id'],
-                                   'checkpoint':volatile_checkpoint(rec),
-                                   'runtime':rec['runtime']})
-
-
-def volatile_load(port,rec):
-    """Only resume sampling when volatile state matches durable policy.
-
-    A missing/corrupt tmpfs file breaks monitoring continuity, but it cannot
-    release a durable hold or override a pending kernel transition.
-    """
-    if 'auto' not in rec or rec.get('pending'):return False
+def percent_argument(text):
     try:
-        data=read_json(volatile_path(port))
-        if not isinstance(data,dict) or data.get('boot_id')!=rec['runtime']['boot_id']:
-            raise Error('临时运行状态过期')
-        if data.get('checkpoint')!=volatile_checkpoint(rec):
-            raise Error('临时运行状态与已保存限速意图不符')
-        copy_rec=dict(rec,runtime=data['runtime'])
-        validate_record(port,copy_rec)
-        # Never use volatile state for persistent phases: it is only a sampler.
-        for d in CHAIN:
-            st=copy_rec['runtime']['dirs'][d]
-            durable=rec['runtime']['dirs'][d]
-            if (st['phase'],st['until'])!=(durable['phase'],durable['until']):
-                raise Error('临时状态阶段不一致')
-        rec['runtime']=data['runtime']
-        return True
-    except (Error,KeyError,TypeError,ValueError,OSError):
-        for state in rec['runtime']['dirs'].values():
-            break_continuity(state,'采样缓存不可用，重建基线')
-        return False
+        value = Decimal(text)*100
+    except DecimalException as exc:
+        raise argparse.ArgumentTypeError('阈值须为百分数') from exc
+    if not value.is_finite() or not 0 < value <= 10000 or value != int(value):
+        raise argparse.ArgumentTypeError('阈值须大于 0 且不超过 100，最多两位小数')
+    return int(value)
 
 
-def break_continuity(s,reason):
-    s.update(last=None,high_since=None,monitor_start_bytes=None,
-             progress=0.0,mbps=None,lower_mbps=None,
-             busy_since=None,reason=reason)
+def settings():
+    value = read(STATE, None)
+    if value is None:
+        raise Error('请先安装并选择网卡')
+    if value.get('version') != 1:
+        raise Error('不支持的状态文件版本')
+    return value
 
 
-def finalize_hold_activity(s,hold):
-    # When pressure ends, pin recovery to the most recent *confirmed* busy
-    # sample. No per-second fsync: one durable deadline update at this edge.
-    last_busy=s.get('last_busy_at')
-    if last_busy is not None:
-        s['until']=max(s['until'],last_busy+hold)
-    s['last_busy_at']=None
-    s['busy_since']=None
-
-
-def police_blocks(output):
-    heads=list(re.finditer(r'^\s*action order [0-9]+:\s+police\s+0x([0-9a-f]+)\b',output,re.I|re.M))
-    blocks={}
-    for i,m in enumerate(heads):
-        index=int(m[1],16)
-        if index in blocks:raise Error('tc action 快照包含重复 index')
-        blocks[index]=output[m.start():heads[i+1].start() if i+1<len(heads) else len(output)]
-    return blocks
-
-
-def traffic_snapshot():
-    # One global policer dump for ALL ports. The four flowers share these stats;
-    # summing the copies printed by tc filter show would count every byte 4x.
-    start=boottime()
-    output=run(['tc','-s','actions','ls','action','police'])
-    end=boottime()
-    if not 0<=end-start<=MAX_QUERY_TIME:raise Error('tc 统计读取过慢/时钟异常，丢弃采样')
-    return {'start':start,'end':end,'blocks':police_blocks(output)}
-
-
-def traffic_sample(port,d,rec,snapshot,nft_items,*,generation=None):
-    if snapshot is None:raise Error('tc 统计快照不可用')
-    block=snapshot['blocks'].get(tc_police_index(port,d),'')
-    sent=re.findall(r'\bSent\s+([0-9]+)\s+bytes\s+([0-9]+)\s+pkt\s+' 
-                    r'\(dropped\s+([0-9]+),\s+overlimits\s+([0-9]+)',block)
-    installed=re.findall(r'\binstalled\s+([0-9]+)\s+sec\b',block)
-    counts=re.search(r'\bref\s+([0-9]+)\s+bind\s+([0-9]+)\b',block)
-    if (len(sent)!=1 or len(installed)!=1 or not counts or int(counts[2])!=4
-        or int(counts[1]) not in (4,5) or not re.search(r'^\s*skip_hw\s*$',block,re.M)):
-        raise Error('tc 字节/创建时间/共享绑定统计缺失或不兼容')
-    count,packets,drops,overlimits=map(int,sent[0]);age=int(installed[0]);start=snapshot['start'];end=snapshot['end']
-    if (max(count,packets,drops,overlimits)>=2**64 or drops>packets
-        or overlimits>packets or age>end+2):
-        raise Error('tc 计数/创建时间异常')
-    # Quantized installed age defines an interval, not a fabricated exact birth.
-    # Intersect it over successive samples to detect action recreation even if
-    # the new counter has already overtaken the previous counter.
-    handles=(sorted(r['rule']['handle'] for r in nft_items if 'rule' in r
-                    and r['rule'].get('comment','').startswith(f'pbw-{port}-{d}-'))
-             if generation is None else list(generation.get((port,d),())))
-    return {'bytes':count,'drops':drops,'overlimits':overlimits,
-            'start':start,'end':end,
-            'birth_lo':max(0.0,start-age-1.1),'birth_hi':end-age+0.1,
-            'generation':handles}
-
-
-def observe(s,sample,base,options,limited=None):
-    previous=s['last'];s['last']=sample
-    s['mbps']=s['lower_mbps']=None
-    if previous is None:
-        s['reason']='建立统计基线';return False
-    low=sample['start']-previous['end'];high=sample['end']-previous['start']
-    birth_lo=max(sample['birth_lo'],previous['birth_lo'])
-    birth_hi=min(sample['birth_hi'],previous['birth_hi'])
-    reason=None
-    max_gap=max_sample_gap(options)
-    if not MIN_SAMPLE<=low or high>max_gap:reason='采样间隔异常/延迟，重新累计'
-    elif sample['generation']!=previous['generation'] or birth_lo>birth_hi:reason='内核规则重建，重新累计'
-    elif sample['bytes']<previous['bytes']:reason='计数器清零/回绕，重新累计'
-    elif s['phase']=='hold' and (limited is None or
-          any(k not in sample or k not in previous for k in ('drops','overlimits'))):
-        reason='缺少可靠丢包计数，重新建立滚动保护采样基线'
-    elif s['phase']=='hold' and (sample['drops']<previous['drops'] or
-                                 sample['overlimits']<previous['overlimits']):
-        reason='丢包计数器清零/回绕，重新建立基线'
-    if reason:
-        break_continuity(s,reason);s['last']=sample;return False
-    sample.update(birth_lo=birth_lo,birth_hi=birth_hi)
-    delta=sample['bytes']-previous['bytes']
-    midpoint=(low+high)/2
-    s['mbps']=delta*8/midpoint/1000000
-    s['lower_mbps']=delta*8/high/1000000
-    if s['phase']=='hold':
-        # tc's 'Sent' counts attempted/action-seen bytes (possibly dropped),
-        # NOT acknowledged client throughput. Here it is pressure evidence.
-        # Require either near-capacity attempted traffic, or repeated drops
-        # accompanied by meaningful traffic. An isolated drop is insufficient.
-        near=Decimal(delta)*10000 >= Decimal(str(high))*limited*ROLLING_NEAR_LIMIT_BP
-        drop_delta=max(sample['drops']-previous['drops'],
-                       sample['overlimits']-previous['overlimits'])
-        congested=(Decimal(delta)*10000 >= Decimal(str(high))*limited*ROLLING_DROP_FLOOR_BP
-                   and Decimal(drop_delta)>=Decimal(str(high))*ROLLING_DROP_PPS)
-        if near or congested:
-            if s.get('busy_since') is None:s['busy_since']=previous['end']
-            confirmed=sample['start']-s['busy_since']>=min(ROLLING_CONFIRM_SECONDS,
-                                                            options['hold'])
-            if confirmed:
-                s['last_busy_at']=sample['start']
-                # Checkpoint at most once per ~half hold while constantly busy.
-                # On falling edge finalize_hold_activity pins the exact deadline.
-                if s['until']-sample['start']<=options['hold']/2:
-                    s['until']=max(s['until'],sample['start']+options['hold'])
-                s['reason']='滚动保护续期：'+('持续接近降速上限' if near else '持续超限丢包')
-            else:
-                s['reason']='检测到拥塞，等待连续采样确认'
-        else:
-            finalize_hold_activity(s,options['hold'])
-            s['reason']='负载下降，等待滚动保护期结束'
-        s.update(high_since=None,monitor_start_bytes=None,progress=0.0)
-        return True
-    if s['phase']!='monitor':
-        s.update(high_since=None,monitor_start_bytes=None,progress=0.0,
-                 reason='冷却期间只展示采样');return True
-    # A strict 100% EACH SECOND test loses continuous TCP congestion when
-    # a small tc police token bucket yields alternating 9/11 Mbps samples.
-    # Preserve the user-selected threshold as the required WHOLE-WINDOW
-    # mean. Ignore an isolated fast burst by also requiring EVERY sample
-    # to remain actively near the user-selected threshold (85% floor).
-    trigger=options['trigger_bp']
-    active=(Decimal(delta)*10000*10000 >=
-            Decimal(str(high))*base*trigger*MONITOR_ACTIVE_BP)
-    if not active:
-        s.update(high_since=None,monitor_start_bytes=None,progress=0.0,
-                 reason='负载明显低于阈值，连续窗口清零')
-        return True
-    if s['high_since'] is None or s.get('monitor_start_bytes') is None:
-        s['high_since']=previous['end']
-        s['monitor_start_bytes']=previous['bytes']
-    s['progress']=max(0.0,sample['start']-s['high_since'])
-    s['reason']='持续有负载，等待整段窗口平均达到阈值'
-    if s['progress']>=options['after']:
-        total=sample['bytes']-s['monitor_start_bytes']
-        duration=sample['end']-s['high_since']
-        reached=(duration>0 and Decimal(total)*10000 >=
-                 Decimal(str(duration))*base*trigger)
-        if reached:
-            s.update(phase='entering',until=None,high_since=None,
-                     monitor_start_bytes=None,progress=0.0,last=None,
-                     busy_since=None,last_busy_at=None,reason='整段窗口达到阈值，等待降速生效')
-        elif duration>=options['after']*2:
-            # Not enough evidence across TWO entire periods: slide the
-            # anchor to the previous sample rather than allowing an
-            # unbounded historic average to affect a future burst.
-            s.update(high_since=previous['end'],
-                     monitor_start_bytes=previous['bytes'],
-                     progress=max(0.0,sample['start']-previous['end']),
-                     reason='持续窗口仍未达阈值，重新累计')
-        else:
-            # Allow a short additional window for TCP 9/11 oscillation:
-            # the first 5 samples may average 9.4 while six average 10.
-            s['reason']='持续负载中，等待整段平均达到阈值'
-    return True
-
-
-def advance_auto(rec,now,samples,errors):
-    a=rec['auto'];rt=rec['runtime']
-    checked=rt['checked_at']
-    if checked is not None and now<checked:
-        for s in rt['dirs'].values():break_continuity(s,'启动内时钟倒退；保持当前限速并等待修复')
-        raise Error('CLOCK_BOOTTIME 倒退，拒绝提前恢复')
-    rt['checked_at']=now
-    for d,s in rt['dirs'].items():
-        phase=s['phase']
-        if phase=='cooldown' and now>=s['until']:
-            break_continuity(s,'冷却结束，重新建立采样基线')
-            s.update(phase='monitor',until=None)
-        if s['phase'] in ('entering','restoring'):continue
-        if samples.get(d) is None:
-            if phase=='hold':finalize_hold_activity(s,a['hold'])
-            break_continuity(s,errors.get(d,'采样失败'))
-        else:
-            valid=observe(s,samples[d],a['base'][d],a,
-                          a['limited'][d] if phase=='hold' else None)
-            if phase=='hold' and not valid:finalize_hold_activity(s,a['hold'])
-        # Expiration MUST be evaluated after this tick's pressure evidence:
-        # rolling protection cannot be released on a sustained busy tick.
-        if s['phase']=='hold' and now>=s['until']:
-            finalize_hold_activity(s,a['hold'])
-            if now>=s['until']:
-                break_continuity(s,'滚动保护到期，等待基础速度生效')
-                s.update(phase='restoring',until=None,last_busy_at=None)
-                rec[d]=a['base'][d];rec['pending']=True
-        if s['phase']=='entering':rec[d]=a['limited'][d];rec['pending']=True
-
-
-def finish_apply(port,rec,config,*,watch_rows=None,damaged_siblings=False):
-    # Caller persists intent BEFORE any kernel mutation. On crash, replay is safe.
-    if watch_rows is None and not damaged_siblings:
-        apply(port,rec,config)
-    else:
-        apply(port,rec,config,watch_rows=watch_rows,damaged_siblings=damaged_siblings)
-    if rec.get('deleting'):
-        port_file(port).unlink(missing_ok=True)
-        directory=os.open(port_file(port).parent,os.O_RDONLY|os.O_DIRECTORY)
-        try:os.fsync(directory)
-        finally:os.close(directory)
-        volatile_clear(port)
+def install(iface):
+    old = read(STATE, None)
+    if old:
+        if iface and iface != old.get('iface'):
+            raise Error(f'已绑定 {old.get("iface")}')
+        if old.get('version') != 1:
+            raise Error('不支持的状态文件版本')
+        print(f'设备: {old["iface"]}')
         return
-    if 'auto' in rec:
-        now=boottime();a=rec['auto']
-        for d,s in rec['runtime']['dirs'].items():
-            if s['phase']=='entering':
-                s.update(phase='hold',until=now+a['hold'],busy_since=None,last_busy_at=None,
-                         reason='降速已通过审计，滚动保护开始')
-                print(f'{port} {d}: 自动降速 {rate_mbps(rec[d])} Mbps，滚动保护 {a["hold"]} 秒')
-            elif s['phase']=='restoring':
-                s.update(phase='cooldown' if a['cooldown'] else 'monitor',
-                         until=now+a['cooldown'] if a['cooldown'] else None,
-                         busy_since=None,last_busy_at=None,
-                         reason='基础速度已恢复')
-                print(f'{port} {d}: 恢复基础速度 {rate_mbps(rec[d])} Mbps')
-    rec['pending']=False
-    write_json(port_file(port),rec)
-    if 'auto' in rec:volatile_save(port,rec)
+    if not iface:
+        route = query('ip', '-j', 'route', 'show', 'default')
+        if not route:
+            route = query('ip', '-6', '-j', 'route', 'show', 'default')
+        choices = {r['dev'] for r in route if r.get('dev')}
+        if len(choices) != 1:
+            raise Error('默认出口不唯一，请用 --iface 指定受管理网卡')
+        iface = choices.pop()
+    device = links().get(iface)
+    if not device or iface == 'lo' or device.get('linkinfo', {}).get('info_kind') == 'ifb':
+        raise Error(f'无法在 {iface} 上管理本机端口')
+    save(STATE, {'version': 1, 'iface': iface, 'ports': {}}, durable=True)
+    print(f'设备: {iface}')
 
 
-def reconcile(config,monitor=False):
-    rows,failures=records_for_watch();identity=boot_id()
-    # Preserve the original discovery result while failures are appended later.
-    damaged_siblings=bool(failures)
-    def finish_repair(port,rec):
-        if damaged_siblings:
-            finish_apply(port,rec,config,watch_rows=rows,damaged_siblings=True)
-        else:
-            finish_apply(port,rec,config)
-    if any('auto' in r for r in rows.values()) and not config.get('tc_enabled'):
-        raise Error('自动模式必须启用 tc；拒绝 nft-only 静默降级')
-    for port,rec in rows.items():
-        if 'auto' in rec and rec['runtime']['boot_id']!=identity:
-            volatile_clear(port)
-            reset_auto_boot(rec,identity);write_json(port_file(port),rec)
-        elif 'auto' in rec:
-            volatile_load(port,rec)
+def policy_data(base, auto=None):
+    return {'revision': uuid.uuid4().hex, 'base': base, 'auto': auto}
+
+
+def preflight_port(kernel, port, policy):
+    for d in DIRS:
+        kernel.device(port, d)
+        kernel.check_rate(policy['base'][d])
+        if policy.get('auto'):
+            kernel.check_rate(policy['auto']['limit'][d])
+        kernel.rules(port, d, installing=bool(policy['base'][d]))
+
+
+def apply_port(config, port, policy, status=None):
+    # Check both directions before changing any owned queue or filter.
+    kernel = Kernel(config['iface'], prepare=any(policy['base'].values()))
+    preflight_port(kernel, port, policy)
+    status = status or {}
+    for d in DIRS:
+        state = status.get(d, {})
+        kernel.configure(port, d, target(policy, d, state), shaping_latency(policy, d, state))
+
+
+def change_port(config, port, new):
+    ports = config['ports']
+    old = ports.get(port)
+    info = runtime()
+    status = status_for(info, port, old) if old else {}
+    if (old and new and old['base'] == new['base'] and old.get('auto') == new.get('auto')
+            and any(new['base'].values())):
+        apply_port(config, port, old, status)
+        print(f'{port} 配置一致，保留当前计时')
+        return
+    empty = policy_data(dict.fromkeys(DIRS, 0))
+    if new is None or not any(new['base'].values()):
+        # Keep a zero-rate intent until the cleanup has succeeded.
+        new = empty
+    # A rejected rule must never become a stored policy or affect either direction.
+    preflight_port(Kernel(config['iface']), port, new)
+    ports[port] = new
+    save(STATE, config, durable=True)
     try:
-        nft_items=ensure_base()
-        nft_index=_nft_watch_index(nft_items)
-        tc_items=tc_snapshot(config['iface']) if config.get('tc_enabled') else None
-    except Exception:
-        for port,rec in rows.items():
-            if 'auto' in rec:
-                for s in rec['runtime']['dirs'].values():break_continuity(s,'规则快照失败，连续时间清零')
-                volatile_clear(port)
-                write_json(port_file(port),rec)
-        raise
-    traffic=None;traffic_error='本轮没有有效统计'
-    if monitor and any('auto' in r for r in rows.values()):
-        try:traffic=traffic_snapshot()
-        except Error as e:traffic_error=str(e);failures.append(traffic_error)
-    for port,rec in rows.items():
+        apply_port(config, port, new)
+    except Error as exc:
+        if old:
+            ports[port] = old
+        else:
+            ports[port] = empty
+        save(STATE, config, durable=True)
         try:
-            healthy=(not rec.get('pending') and nft_ok(port,rec,nft_items,validated=True,index=nft_index)
-                     and (not config.get('tc_enabled') or tc_ok(port,rec,config['iface'],tc_items)))
-            if 'auto' in rec:
-                if not healthy:
-                    for s in rec['runtime']['dirs'].values():break_continuity(s,'规则待修复，连续时间清零')
-                    rec['pending']=True;write_json(port_file(port),rec)
-                    finish_repair(port,rec)
-                    # Do not use a snapshot taken before repair; next watch rebases.
-                    continue
-                if monitor:
-                    samples={};errors={}
-                    for d in CHAIN:
-                        try:
-                            if traffic is None:raise Error(traffic_error)
-                            samples[d]=traffic_sample(port,d,rec,traffic,nft_items,generation=nft_index['generation'])
-                        except Error as e:
-                            samples[d]=None;errors[d]=str(e)
-                            if traffic is not None:failures.append(f'{port}/{d}: {e}')
-                    durable_before=volatile_checkpoint(rec)
-                    advance_auto(rec,boottime(),samples,errors)
-                    if rec.get('pending') or volatile_checkpoint(rec)!=durable_before:
-                        # Persist decisions before any kernel change; not raw samples.
-                        write_json(port_file(port),rec)
-                        if rec.get('pending'):
-                            finish_repair(port,rec)
-                        else:volatile_save(port,rec)
-                    else:
-                        # One atomic tmpfs write per tick; avoids fsyncing flash/disk
-                        # once every 30 seconds for every monitored port.
-                        volatile_save(port,rec)
-            elif not healthy or rec.get('deleting'):
-                rec['pending']=True;write_json(port_file(port),rec)
-                finish_repair(port,rec)
-        except Exception as e:
-            # Save continuity failure without inventing a new bandwidth target.
-            if 'auto' in rec:
-                for s in rec['runtime']['dirs'].values():break_continuity(s,'本轮操作失败，等待修复')
-                volatile_clear(port)
-                write_json(port_file(port),rec)
-            failures.append(f'{port}: {e}')
-    if failures:raise Error('自检/采样失败：'+'；'.join(failures))
+            apply_port(config, port, old or empty, status)
+            if not old:
+                del ports[port]
+                save(STATE, config, durable=True)
+        except Error as rollback:
+            print(f'回退待修复: {rollback}', file=sys.stderr)
+        raise exc
+    if new is empty:
+        finish_deletions(config, info, [port])
+    info.pop(port, None)
+    save_runtime(info)
+    print(f'{port} 已更新')
 
 
-def auto_operate(args,config):
-    port=port_num(args.port)
-    if args.auto_action=='set':
-        if not config.get('tc_enabled'):raise Error('auto set 必须使用 tc，不能 nft-only')
-        options=auto_options(args)
-        current=read_json(port_file(port),default={'port':port,'up':0,'down':0})
-        validate_record(port,current)
-        commit(port,options['base']['up'],options['base']['down'],config,auto=options)
-        print(f'{port}: 自动模式已保存，上下行独立监测；after={options["after"]}s / 滚动hold={options["hold"]}s')
-        return
-    rec=read_json(port_file(port));validate_record(port,rec)
-    if args.auto_action=='status' and 'auto' in rec:volatile_load(port,rec)
-    if args.auto_action=='off':
-        if 'auto' not in rec:
-            print(f'{port}: 已为静态模式');return
-        base=rec['auto']['base']
-        commit(port,base['up'],base['down'],config)
-        print(f'{port}: 自动模式已关闭并恢复基础带宽');return
-    if 'auto' not in rec:
-        print(f'{port}: 静态模式，上传 {rate_mbps(rec["up"])} / 下载 {rate_mbps(rec["down"])} Mbps');return
-    nft_items=nft_snapshot(False)
-    tc_items=tc_snapshot(config['iface']) if config.get('tc_enabled') else None
-    state,_,_=audit_one(port,rec,config,nft_items,tc_items)
-    now=boottime();a=rec['auto'];rt=rec['runtime']
-    same_boot=rt['boot_id']==boot_id()
-    print(f'端口 {port}: 内核审计={state} pending={rec.get("pending",False)}；'
-          '当前速度为目标配置，审计 OK 才表示内核已匹配')
-    print(f'阈值={a["trigger_bp"]/100:g}% 连续={a["after"]}s 滚动保护={a["hold"]}s 冷却={a["cooldown"]}s')
-    for d,s in rt['dirs'].items():
-        age=max(0,now-s['last']['end']) if same_boot and s['last'] else None
-        fresh=age is not None and age<=max_sample_gap(a) and state=='OK'
-        measured=f'{s["mbps"]:.4f}' if fresh and s['mbps'] is not None else '不可用/过期'
-        lower=f'{s["lower_mbps"]:.4f}' if fresh and s['lower_mbps'] is not None else '不可用'
-        remain=max(0,s['until']-now) if same_boot and s['until'] is not None else None
-        progress=s['progress'] if fresh else 0
-        print(f'{d}: 基础={rate_mbps(a["base"][d])} 当前目标={rate_mbps(rec[d])} '
-              f'采样={measured} Mbps 判定下界={lower} Mbps 样本年龄={age}秒 '
-              f'阶段={s["phase"]} 连续进度={progress:.1f}/{a["after"]}秒 '
-              f'保护/冷却剩余={remain}秒；{s["reason"]}')
-    print('采样值为最近一次 watch 的窗口平均值；status 只读，不改变触发计时。')
-    if not same_boot:print('检测到重启：等待 repair/watch 恢复基础带宽并重建监测。')
+def require(ports, port):
+    if port not in ports:
+        raise Error(f'端口 {port} 未配置')
+    return ports[port]
 
 
-def listen_ports():
-    out=run(['ss','-H','-ltnu'],check=False) or ''
-    found=set()
-    for row in out.splitlines():
-        m=re.search(r':(\d+)\s',row+' ')
-        if m:found.add(int(m.group(1)))
-    return found
-
-def audit_one(port,rec,config,nft_items=None,tc_items=None):
-    nft=nft_ok(port,rec,nft_items)
-    tc=tc_ok(port,rec,config['iface'],tc_items) if config.get('tc_enabled') else None
-    return ('OK' if nft and (tc is None or tc) and not (rec['down']>0 and tc is None)
-            and not rec.get('pending')
-            and ('auto' not in rec or rec['runtime']['boot_id']==boot_id()) else 'STALE',nft,tc)
-
-def units():
-    exe='/usr/local/sbin/portbw'
-    return {
-    'portbw-restore.service':f'''[Unit]
-Description=Restore persistent independent port bandwidth policies
-After=local-fs.target nftables.service systemd-udev-settle.service
-Before=multi-user.target
-
-[Service]
-Type=oneshot
-ExecStart={exe} repair
-TimeoutStartSec=120
-UMask=0077
-
-[Install]
-WantedBy=multi-user.target
-''',
-    'portbw-watch.service':f'''[Unit]
-Description=Resident port bandwidth dynamic monitor (upstream algorithm)
-After=local-fs.target portbw-restore.service
-Wants=portbw-restore.service
-# Repeated failures must not hit the systemd restart rate limiter.
-StartLimitIntervalSec=0
-
-[Service]
-Type=notify
-NotifyAccess=main
-ExecStart={exe} resident
-Environment=PYTHONUNBUFFERED=1
-# READY signals an operating resident loop; the installer independently verifies
-# an actual clean completed round. Bad ports do not imply a hung monitor.
-TimeoutStartSec=120s
-# Clean/degraded completed rounds feed WATCHDOG; global failures, deadlocks
-# and unhandled exceptions do not. The watchdog still kills a truly hung round.
-WatchdogSec=120s
-WatchdogSignal=SIGKILL
-Restart=always
-RestartSec=2s
-TimeoutStopSec=35s
-KillMode=control-group
-CPUAccounting=yes
-UMask=0077
-
-[Install]
-WantedBy=multi-user.target
-''',
-    }
-
-def install(args):
-    for program in ('nft','tc','ip','ss','systemctl'):
-        if not shutil.which(program):raise Error(f'缺少命令：{program}')
-    if not Path('/run/systemd/system').exists():raise Error('需要 PID1=systemd')
-    with lock():
-        before=cfg() if (CONF/'config.json').exists() else {}
-        iface=args.iface or before.get('iface')
-        if not iface or not IF_RE.fullmatch(iface) or iface in ('.','..'):
-            raise Error('请指定合法 --iface，例如 eth0')
-        run(['ip','link','show','dev',iface])
-        enabled=not args.nft_only
-        if args.iface is None and args.nft_only is False and before:
-            enabled=before.get('tc_enabled',True)
-        config={'iface':iface,'tc_enabled':enabled,'version':2}
-        # A mode change with existing policies can leave old tc limits silently
-        # enforced while the CLI reports tc=off.  Refuse rather than misreport.
-        if before and before.get('tc_enabled',True)!=enabled and records():
-            raise Error('已有端口策略时不允许直接切换 tc/nft-only 模式；先手动核对并迁移现有 tc 规则')
-        # Validate before publishing. An ingress qdisc collision is not removed.
-        if enabled:
-            kinds={e.get('kind') for e in tc_qdiscs(iface)}
-            if 'ingress' in kinds and 'clsact' not in kinds:
-                raise Error('已有 ingress qdisc，不覆盖；请用 --nft-only 明确选择单层')
-        # Test nft named limit support at parsing level without creating a live probe table.
-        run(['nft','-c','-f','-'],input=(
-            'add table inet pbw_capability_probe\n'
-            'add chain inet pbw_capability_probe test { type filter hook input priority -5; policy accept; }\n'
-            'add limit inet pbw_capability_probe lim { rate over 125000 bytes/second burst 16384 bytes; }\n'
-            'add rule inet pbw_capability_probe test meta l4proto { tcp, udp } th dport 54321 limit name "lim" drop\n'))
-        # Never replace settings while active policies would silently migrate to a different iface.
-        if before and before.get('iface')!=iface and records():
-            raise Error('已有端口规则，禁止静默修改绑定网卡；先在原网卡解除 tc 后迁移')
-        ensure_base()
-        cfg_path=CONF/'config.json'
-        old_cfg=cfg_path.read_bytes() if cfg_path.exists() else None
-        unit_paths={n:UNITS/n for n in units()}
-        old_units={n:(p.read_bytes() if p.exists() else None) for n,p in unit_paths.items()}
-        old_enabled={n:run(['systemctl','is-enabled',n],check=False) for n in unit_paths}
-        old_active={n:run(['systemctl','is-active',n],check=False) for n in unit_paths}
-        try:
-            write_json(cfg_path,config)
-            for name,body in units().items():
-                write_atomic(unit_paths[name],body.encode(),0o644)
-            run(['systemctl','daemon-reload'])
-            # Check the EFFECTIVE property, not just the text: a drop-in override
-            # or unrecognized directive must not silently break 1s sampling.
-            limit=run(['systemctl','show','portbw-watch.service',
-                       '-p','StartLimitIntervalUSec'])
-            if limit is None or limit.strip()!='StartLimitIntervalUSec=0':
-                raise Error('portbw-watch.service 启动频率限制未关闭；'
-                            f'实际={limit!r}；请检查 systemd drop-in 覆盖配置')
-            # Fresh installs can have a never-started service that is not loaded.
-            # Do not call reset-failed unless systemd reports an actual failure.
-            # run(..., check=False) returns None for a nonzero exit status, but
-            # returns '' when is-failed --quiet reports success (exit status 0).
-            if run(['systemctl','is-failed','--quiet','portbw-watch.service'], check=False) is not None:
-                run(['systemctl','reset-failed','portbw-watch.service'])
-            run(['systemctl','enable','portbw-restore.service','portbw-watch.service'])
-            if enabled:tc_prepare(iface)
-            for port,rec in records().items():
-                if 'auto' in rec and rec['runtime']['boot_id']!=boot_id():
-                    reset_auto_boot(rec,boot_id());write_json(port_file(port),rec)
-                finish_apply(port,rec,config)
-            # Start asynchronously: install() still holds the manager flock here;
-            # Type=notify would deadlock waiting for READY if start were blocking.
-            run(['systemctl','restart','--no-block','portbw-watch.service'])
-        except BaseException:
-            # Roll back only config/units written here; saved port policies stay (pending) for repair.
+def inspect(config, port=None, as_json=False, audit=False):
+    ports = config['ports']
+    if port is not None:
+        require(ports, port)
+        ports = {port: ports[port]}
+    info = runtime()
+    kernel = Kernel(config['iface'])
+    output = []
+    for port, policy in sorted(ports.items(), key=lambda pair: int(pair[0])):
+        states = status_for(info, port, policy)
+        row = {'port': int(port), 'policy': policy, 'directions': {}}
+        for d in DIRS:
+            state = states[d]
+            rate = target(policy, d, state)
             try:
-                if old_cfg is None:cfg_path.unlink(missing_ok=True)
-                else:write_atomic(cfg_path,old_cfg)
-                for name,old in old_units.items():
-                    if old is None:
-                        run(['systemctl','disable',name],check=False);unit_paths[name].unlink(missing_ok=True)
-                    else:write_atomic(unit_paths[name],old,0o644)
-                run(['systemctl','daemon-reload'],check=False)
-                for name,old in old_enabled.items():
-                    if (old or '').strip() in ('enabled','enabled-runtime','linked','linked-runtime'):
-                        run(['systemctl','enable',name],check=False)
-                    else:
-                        run(['systemctl','disable',name],check=False)
-                for name,old in old_active.items():
-                    if (old or '').strip()=='active':run(['systemctl','start',name],check=False)
-                    else:run(['systemctl','stop',name],check=False)
-            except Exception as e:print(f'回滚配置时出错：{e}',file=sys.stderr)
-            raise
-        print(f'portbw 安装/更新完成；接口={iface}；双层 tc={enabled}；不会修改 root qdisc。')
-
-def _report_char_width(char):
-    # Match the independent vless_audit.sh table renderer: CJK is 2 cells.
-    from unicodedata import combining, east_asian_width
-    if char in ('\n','\r') or combining(char):return 0
-    return 2 if east_asian_width(char) in ('W','F') else 1
-
-
-def _report_width(value):
-    return sum(_report_char_width(char) for char in str(value))
-
-
-def _report_pad(value,width,align='left'):
-    value=str(value)
-    gap=' '*max(0,width-_report_width(value))
-    return gap+value if align=='right' else value+gap
+                ok = kernel.healthy(port, d, rate, shaping_latency(policy, d, state))
+            except Error as exc:
+                ok = False
+                state = dict(state, error=str(exc))
+            row['directions'][d] = dict(state, phase=mode(policy, state), target=rate, healthy=ok)
+        output.append(row)
+    if as_json:
+        print(json.dumps(output, ensure_ascii=False))
+    else:
+        if not output:
+            print('暂无限速策略')
+        for row in output:
+            auto = row['policy'].get('auto')
+            label = ('静态' if not auto else
+                     f'自动 阈值={auto["trigger_bp"]/100:g}% 累计={auto["after"]}s')
+            print(f'{row["port"]} {label}')
+            for d, view in row['directions'].items():
+                measured = view.get('mbps')
+                average = view.get('window_mbps')
+                phase = view['phase']
+                status = 'OK' if view['healthy'] else '异常'
+                remaining = max(0, view['until']-clock()) if view.get('until') is not None and phase in ('hold','cooldown') else 0
+                progress = (f'  窗口={view.get("seconds", 0):g}s  均速={average:g} Mbps' if average is not None
+                            else f'  满载={view.get("seconds", 0):g}s')
+                print(f'  {d}: {mbps(view["target"])} Mbps  {phase}  内核={status}'
+                      f'  采样={measured if measured is not None else "-"} Mbps'
+                      f'{progress}  等待={remaining:.0f}s'
+                      f'  丢包={view.get("drops", 0)}')
+                if view.get('error'):
+                    print(f'    {view["error"]}')
+    return int(audit and any(not d['healthy'] for row in output for d in row['directions'].values()))
 
 
-def _report_wrap(value,width):
-    value=str(value or '-')
-    parts=[]
-    for line in value.replace('\r','').split('\n'):
-        line=line.strip()
-        if not line:
-            parts.append('');continue
-        while _report_width(line)>width:
-            cut=0;used=0
-            for i,char in enumerate(line):
-                w=_report_char_width(char)
-                if used+w>width:break
-                cut=i+1;used+=w
-            if not cut:cut=1
-            # Break at a natural slash or separator when possible, like VLESS.
-            breaking=max((i+1 for i,char in enumerate(line[:cut]) if char in '/_:- '),default=0)
-            if breaking and breaking>=cut//2:cut=breaking
-            parts.append(line[:cut].rstrip())
-            line=line[cut:].lstrip()
-        parts.append(line)
-    return parts or ['-']
+def parser():
+    root = argparse.ArgumentParser(description='本机 TCP/UDP 按端口队列限速')
+    cmds = root.add_subparsers(dest='cmd', required=True)
+    cmds.add_parser('install').add_argument('--iface')
+    static = cmds.add_parser('set')
+    static.add_argument('port', type=port_argument)
+    static.add_argument('up', type=rate_argument)
+    static.add_argument('down', type=rate_argument)
+    for d in DIRS:
+        part = cmds.add_parser(d)
+        part.add_argument('port', type=port_argument)
+        part.add_argument('rate', type=rate_argument)
+    cmds.add_parser('del', aliases=['delete']).add_argument('port', type=port_argument)
+    owned = cmds.add_parser('delete-owned')
+    owned.add_argument('port', type=port_argument)
+    owned.add_argument('owner')
+    show = cmds.add_parser('show')
+    show.add_argument('port', type=port_argument)
+    show.add_argument('--json', action='store_true')
+    for name in ('list', 'report', 'audit', 'status'):
+        cmds.add_parser(name).add_argument('--json', action='store_true')
+    auto = cmds.add_parser('auto').add_subparsers(dest='auto_cmd', required=True)
+    new = auto.add_parser('set')
+    new.add_argument('port', type=port_argument)
+    for d in ('up', 'down', 'auto-up', 'auto-down'):
+        new.add_argument(f'--{d}', type=rate_argument, required=True)
+    new.add_argument('--trigger', type=percent_argument, required=True)
+    new.add_argument('--after', type=time_argument, required=True)
+    new.add_argument('--hold', type=time_argument, required=True)
+    new.add_argument('--cooldown', type=time_argument, default=60)
+    auto.add_parser('off').add_argument('port', type=port_argument)
+    view = auto.add_parser('status')
+    view.add_argument('port', type=port_argument)
+    view.add_argument('--json', action='store_true')
+    for name in ('repair', 'watch', 'resident'):
+        cmds.add_parser(name)
+    return root
 
 
-def _report_table(schema,rows):
-    """Same heavy box borders, row separators and CJK alignment as vless_audit.sh.
-
-    Standalone on purpose: SOCKS5 hosts may not have VLESS's renderer installed.
-    schema: (heading,min_width,ideal_width,max_width,align,weight).
-    """
-    headings=[item[0] for item in schema]
-    minimum=[item[1] for item in schema]
-    ideal=[item[2] for item in schema]
-    maximum=[item[3] for item in schema]
-    aligned=[item[4] for item in schema]
-    weights=[item[5] for item in schema]
-    columns_env=os.environ.get('COLUMNS','').strip()
-    term=int(columns_env) if columns_env.isdecimal() and int(columns_env)>0 else shutil.get_terminal_size(fallback=(120,24)).columns
-    available=max(sum(minimum),term-len(schema)-1)
-    widths=ideal[:]
-    if sum(widths)>available:
-        order=sorted(range(len(schema)),key=lambda i:(weights[i],ideal[i]-minimum[i]),reverse=True)
-        remaining=sum(widths)-available
-        while remaining:
-            changed=False
-            for i in order:
-                if widths[i]>minimum[i]:
-                    widths[i]-=1;remaining-=1;changed=True
-                    if not remaining:break
-            if not changed:break
-    elif sum(widths)<available:
-        order=sorted(range(len(schema)),key=lambda i:(weights[i],maximum[i]-ideal[i]),reverse=True)
-        remaining=available-sum(widths)
-        while remaining:
-            changed=False
-            for i in order:
-                if widths[i]<maximum[i]:
-                    widths[i]+=1;remaining-=1;changed=True
-                    if not remaining:break
-            if not changed:break
-    def edge(left,mid,right):return left+mid.join('━'*w for w in widths)+right
-    print(edge('┏','┳','┓'))
-    print('┃'+'│'.join(_report_pad(h,w) for h,w in zip(headings,widths))+'┃')
-    print(edge('┣','╋','┫'))
-    for i,row in enumerate(rows):
-        wrapped=[_report_wrap(item,w) for item,w in zip(row,widths)]
-        for line_index in range(max(map(len,wrapped))):
-            cells=[_report_pad(parts[line_index] if line_index<len(parts) else '',widths[j],aligned[j])
-                   for j,parts in enumerate(wrapped)]
-            print('┃'+'│'.join(cells)+'┃')
-        if i+1<len(rows):print(edge('┣','╋','┫'))
-    print(edge('┗','┻','┛'))
+def run_watcher(single):
+    watcher = Watcher()
+    # Each process has its own sample windows. Sharing only the state-file
+    # lock would allow duplicate watchers to alternate on one port.
+    with locked('watcher.lock', nonblocking=True):
+        while True:
+            start = clock()
+            try:
+                with locked():
+                    watcher.run(settings(), runtime())
+            except Error as exc:
+                if single:
+                    raise
+                print(exc, file=sys.stderr, flush=True)
+                time.sleep(2)
+            if single:
+                return 0
+            time.sleep(max(0, 1.035 - (clock()-start)))
 
 
-def _report_one_table(items):
-    """全中文单表格：每个端口一行；窄终端优先保留限速核心信息。"""
-    columns=[
-        ('端口','right'),('模式','left'),('当前上/下','right'),
-        ('正常上/下','right'),('降速上/下','right'),('运行阶段','left'),
-        ('阈值','right'),('持续','right'),('保护','right'),('冷却','right'),
-        ('监听','left'),('防火墙','left'),('流控','left'),('状态','left'),
-    ]
-    widths=[max(_report_width(head),*(_report_width(row[i]) for row in items))
-            for i,(head,_) in enumerate(columns)]
-    columns_env=os.environ.get('COLUMNS','').strip()
-    term=(int(columns_env) if columns_env.isdecimal() and int(columns_env)>0
-          else shutil.get_terminal_size(fallback=(120,24)).columns)
-    show=list(range(len(columns)))
-    # 诊断类信息在窄终端下最后显示；限速值和触发条件永不省略。
-    # 运行阶段也尽量保留；如终端极窄，仍保持一端口一行而不拆成多张表。
-    for i in (10,11,12,5):
-        if sum(widths[j] for j in show)+len(show)+1<=term:break
-        show.remove(i)
-    frame_width=sum(widths[j] for j in show)+len(show)+1
-    if frame_width>term:
-        print(f'注意：当前终端宽度为 {term} 列，完整限速参数需要 {frame_width} 列；'
-              '请加宽终端，表格不会截断数值。')
-    schema=[(columns[i][0],widths[i],widths[i],widths[i],columns[i][1],1)
-            for i in show]
-    _report_table(schema,[tuple(str(row[i]) for i in show) for row in items])
-    hidden=[columns[i][0] for i in range(len(columns)) if i not in show]
-    if hidden:
-        print('因终端较窄暂不显示：'+'、'.join(hidden)+'；加宽窗口可查看全部列。')
-
-
-def report_all(config):
-    """只读查询全部限速：静态、自动混排，使用现有内核审计快照。"""
-    rows=records()
-    if not rows:
-        print('当前没有已保存的端口限速规则。')
-        return
-    listening=listen_ports()
-    nft_items=nft_snapshot(False)
-    tc_items=tc_snapshot(config['iface']) if config.get('tc_enabled') else None
-    phases={'monitor':'监控','entering':'应用中','hold':'保护中',
-            'restoring':'恢复中','cooldown':'冷却'}
-    auto_count=0;unhealthy=[];items=[]
-    for port,rec in sorted(rows.items()):
-        state,nft,tc=audit_one(port,rec,config,nft_items,tc_items)
-        a=rec.get('auto')
-        now=f'{rate_mbps(rec["up"])}/{rate_mbps(rec["down"])}'
-        if a:
-            auto_count+=1
-            base=f'{rate_mbps(a["base"]["up"])}/{rate_mbps(a["base"]["down"])}'
-            limited=f'{rate_mbps(a["limited"]["up"])}/{rate_mbps(a["limited"]["down"])}'
-            phases_now=rec['runtime']['dirs']
-            phase=f'{phases[phases_now["up"]["phase"]]}/{phases[phases_now["down"]["phase"]]}'
-            trigger=f'{a["trigger_bp"]/100:g}%'
-            after=f'{a["after"]}s'
-            hold=f'{a["hold"]}s'
-            cool=f'{a["cooldown"]}s'
+def execute(args):
+    if args.cmd in ('watch', 'resident'):
+        return run_watcher(args.cmd == 'watch')
+    with locked():
+        if args.cmd == 'install':
+            install(args.iface)
+            return 0
+        config = settings()
+        ports = config['ports']
+        if args.cmd in ('show', 'list', 'report', 'audit', 'status') or (
+                args.cmd == 'auto' and args.auto_cmd == 'status'):
+            return inspect(config, getattr(args, 'port', None), args.json, args.cmd == 'audit')
+        if args.cmd == 'repair':
+            info = runtime()
+            for port, policy in ports.items():
+                apply_port(config, port, policy, status_for(info, port, policy))
+            deleted = [port for port, policy in ports.items() if not any(policy['base'].values())]
+            if deleted:
+                finish_deletions(config, info, deleted)
+                save_runtime(info)
+            return 0
+        port = args.port
+        if args.cmd == "delete-owned":
+            previous = ports.get(port)
+            if not previous or previous.get("owner") != args.owner:
+                raise Error("限速策略的归属已改变")
+            change_port(config, port, None)
+            return 0
+        previous = ports.get(port)
+        owner = os.environ.get("JIESHU_RULE_OWNER")
+        if owner and (not re.fullmatch(r"[0-9a-f]{32}", owner)
+                      or (previous is not None and previous.get("owner") != owner)):
+            raise Error("端口已有独立限速或其他节点的策略，请先处理")
+        if args.cmd == 'set':
+            new = policy_data({'up': args.up, 'down': args.down})
+        elif args.cmd in DIRS:
+            base = ports.get(port, {'base': dict.fromkeys(DIRS, 0)})['base'].copy()
+            base[args.cmd] = args.rate
+            new = policy_data(base)
+        elif args.cmd in ('del', 'delete'):
+            require(ports, port)
+            new = None
+        elif args.auto_cmd == 'off':
+            new = policy_data(require(ports, port)['base'])
         else:
-            base=now;limited=phase=trigger=after=hold=cool='-'
-        items.append((port,'自动' if a else '静态',now,base,limited,phase,
-                      trigger,after,hold,cool,
-                      '是' if port in listening else '否','正常' if nft else '异常',
-                      '停用' if tc is None else '正常' if tc else '异常',
-                      '正常' if state=='OK' else '异常'))
-        if state!='OK':unhealthy.append(port)
-    print(f'端口限速总览：共 {len(rows)} 个端口；速度单位 Mbps（上/下=上传/下载）')
-    _report_one_table(items)
-    print('说明：当前=正在生效的限速；正常=基础速度；降速=触发后的速度；'
-          '运行阶段=上传/下载分别对应的状态。')
-    print('阈值=触发百分比；持续=触发前连续秒数；保护=滚动保护秒数；'
-          '冷却=恢复后等待秒数；“-”表示静态模式不适用。')
-    print(f'合计 {len(rows)} 个端口：自动 {auto_count}，静态 {len(rows)-auto_count}；内核异常 {len(unhealthy)}。')
-    if unhealthy:
-        print('注意：端口 '+', '.join(map(str,unhealthy))+' 的规则状态异常，请运行 portbw audit 检查。')
-    print('提示：本命令只读，不会修复规则、改变限速或重置滚动保护计时。')
+            base = {'up': args.up, 'down': args.down}
+            limit = {'up': args.auto_up, 'down': args.auto_down}
+            if any(not 0 < limit[d] < base[d] for d in DIRS) or not args.after or not args.hold:
+                raise Error('自动模式要求双向 0 < 降档速度 < 基础速度，且持续和保护时间大于零')
+            new = policy_data(base, {'limit': limit, 'trigger_bp': args.trigger, 'after': args.after,
+                                     'hold': args.hold, 'cooldown': args.cooldown})
+        if new is not None:
+            owner = owner or (previous or {}).get("owner")
+            if owner:
+                if not re.fullmatch(r"[0-9a-f]{32}", owner):
+                    raise Error("节点归属标识无效")
+                new["owner"] = owner
+        change_port(config, port, new)
+        return 0
 
 
-def operate(args):
-    action=args.action
-    if action=='install':return install(args)
-    with lock(try_only=action=='watch') as got:
-        if not got:return
-        config=cfg()
-        if action in ('set','up','down','del'):
-            port=port_num(args.port)
-            current=read_json(port_file(port),default={'port':port,'up':0,'down':0})
-            validate_record(port,current)
-            if 'auto' in current:
-                current=dict(current,**current['auto']['base'])
-                print('手动操作将关闭该端口自动模式；未指定方向使用基础带宽')
-            if action=='set':up,down=rate_bytes(args.up_mbit),rate_bytes(args.down_mbit)
-            elif action=='up':up,down=rate_bytes(args.up_mbit),current['down']
-            elif action=='down':up,down=current['up'],rate_bytes(args.down_mbit)
-            else:up=down=0
-            if action!='del' and up==down==0:
-                raise Error('两方向都是 0，请执行 portbw del <port> 删除规则')
-            commit(port,up,down,config,deleting=action=='del')
-            print(f'{port}: {"已手动取消" if action=="del" else f"上传 {rate_mbps(up)}Mbps / 下载 {rate_mbps(down)}Mbps"}')
-            return
-        if action=='report':return report_all(config)
-        if action=='auto':return auto_operate(args,config)
-        if action in ('watch','repair'):
-            reconcile(config,monitor=action=='watch')
-            if action=='repair':print('所有已保存端口策略已校验/修复')
-            return
-        if action in ('list','audit','show'):
-            failures=[]
-            if action=='show':
-                port=port_num(args.port);rec=read_json(port_file(port));validate_record(port,rec);rows={port:rec}
-            else:rows=records()
-            listening=listen_ports()  # audit also reports actual LISTEN state
-            nft_items=nft_snapshot(False)
-            tc_items=tc_snapshot(config['iface']) if config.get('tc_enabled') else None
-            print(f'{"PORT":>5} {"UP Mbps":>10} {"DOWN Mbps":>10} {"LISTEN":>8} {"NFT":>6} {"TC":>7}  STATE')
-            for port,rec in rows.items():
-                state,nft,tc=audit_one(port,rec,config,nft_items,tc_items)
-                print(f'{port:>5} {rate_mbps(rec["up"]):>10} {rate_mbps(rec["down"]):>10} '
-                      f'{("yes" if port in listening else "no"):>8} {("ok" if nft else "MISSING"):>6} '
-                      f'{("off" if tc is None else "ok" if tc else "MISSING"):>7}  {state}')
-                if state!='OK':failures.append(port)
-            if failures and action=='audit':raise Error('有异常限速端口：'+','.join(map(str,failures)))
-            return
-        if action=='status':
-            print(json.dumps({'config':config,'policies':len(records()),'kernel_table':nft_snapshot(False) is not None},indent=2,ensure_ascii=False))
-            return
-        raise Error('未知命令')
-
-
-# Resident supervisor integration. Business functions (including reconcile,
-# traffic_sample, observe, advance_auto, tc/nft and file persistence) are the
-# pinned upstream implementation. This reproduces operate('watch')'s lock/cfg
-# path, while distinguishing a completed degraded round from a skipped lock.
-class ResidentDegraded:
-    """All eligible ports were traversed; one or more reported errors remain.
-
-    The pinned reconcile() raises this exact aggregated prefix ONLY at its
-    end, after processing every valid port; never mark a setup failure clean.
-    """
-    def __init__(self,message):self.message=message
-
-
-def resident_round():
-    with lock(try_only=True) as acquired:
-        if not acquired:return False
-        try:
-            reconcile(cfg(),monitor=True)
-        except Error as exc:
-            if str(exc).startswith('自检/采样失败：'):
-                return ResidentDegraded(str(exc))
-            raise
-        return True
-
-
-def notify_systemd(message):
-    import socket
-    addr=os.environ.get('NOTIFY_SOCKET')
-    if not addr:return False
-    if addr.startswith('@'):addr='\0'+addr[1:]
+if __name__ == '__main__':
     try:
-        with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as sock:
-            sock.settimeout(1.0)
-            sock.sendto(message.encode('utf-8'),addr)
-        return True
-    except OSError as e:
-        print(f'portbw notify 失败: {e}',file=sys.stderr,flush=True)
-        return False
-
-
-def resident_health(state):
-    # tmpfs, outside portbw manager lock: safe read-only status collection.
-    # Only write periodically (not on every 1s watch) to avoid extra CPU.
-    path=Path('/run/portbw/resident-health.json')
-    write_json(path,state)
-
-
-def resident_watch():
-    import datetime
-    import hashlib
-    import signal
-    if not os.environ.get('NOTIFY_SOCKET'):
-        raise Error('resident 必须由 systemd Type=notify 启动；请使用 systemctl start portbw-watch.service')
-    stopping=[False]
-    def stop(_signum,_frame):stopping[0]=True
-    signal.signal(signal.SIGTERM,stop)
-    signal.signal(signal.SIGINT,stop)
-    health={'pid':os.getpid(),'source_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-            'started_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            'last_success_utc':None,'last_completed_utc':None,'last_failure_utc':None,
-            'last_error':None,'last_outcome':None,'consecutive_errors':0,
-            'failed_rounds':0,'degraded_rounds':0,'completed_rounds':0,
-            'successful_rounds':0,'skipped_lock_rounds':0,
-            'last_round_seconds':None,'watchdog_seconds':120,'ready':False}
-    ready=False
-    rounds=0
-    while not stopping[0]:
-        start=time.monotonic()
-        result=None
-        previous_outcome=health['last_outcome']
-        error_changed=False
-        try:
-            result=resident_round()
-        except (Error,OSError,ValueError,KeyError,TypeError) as e:
-            health['consecutive_errors']+=1
-            health['failed_rounds']+=1
-            msg=str(e)[:1000]
-            error_changed=(msg!=health['last_error'])
-            health['last_error']=msg
-            health['last_failure_utc']=datetime.datetime.now(datetime.timezone.utc).isoformat()
-            health['last_outcome']='error'
-            if error_changed or health['consecutive_errors']%300==0:
-                print('巡检未完成，暂不发送 Watchdog 心跳：',e,file=sys.stderr,flush=True)
-        except Exception:
-            # Unknown programming failure: crash to let systemd restart.
-            import traceback
-            traceback.print_exc()
-            raise
-        health['last_round_seconds']=round(time.monotonic()-start,4)
-        if result is True or isinstance(result,ResidentDegraded):
-            now=datetime.datetime.now(datetime.timezone.utc).isoformat()
-            health['completed_rounds']+=1
-            health['last_completed_utc']=now
-            if result is True:
-                health['successful_rounds']+=1
-                health['consecutive_errors']=0
-                health['last_error']=None
-                health['last_success_utc']=now
-                health['last_outcome']='ok'
-            else:
-                health['degraded_rounds']+=1
-                health['consecutive_errors']+=1
-                msg=result.message[:1000]
-                error_changed=(msg!=health['last_error'])
-                health['last_error']=msg
-                health['last_failure_utc']=now
-                health['last_outcome']='degraded'
-                if error_changed or health['consecutive_errors']%300==0:
-                    print('已巡检全部端口，但有错误：',result.message,file=sys.stderr,flush=True)
-            status='Last clean watch at '+now if result is True else 'Degraded round completed; error logged'
-            message=('READY=1\n' if not ready else '')+'WATCHDOG=1\nSTATUS='+status
-            if notify_systemd(message):
-                ready=True
-                health['ready']=True
-        elif result is False:
-            # Preserve v1 semantics: prolonged lock starvation cannot pretend
-            # to be a successful watchdog sampling cycle.
-            health['skipped_lock_rounds']+=1
-            health['last_outcome']='locked'
-        rounds+=1
-        # A tmpfs health checkpoint roughly every 5s, and on state transitions.
-        # Avoid the v2/third-party variant's per-second fsync on persistent faults.
-        if (rounds==1 or rounds%5==0 or health['last_outcome']!=previous_outcome or error_changed):
-            try:resident_health(health)
-            except OSError as e:print('健康状态写入失败:',e,file=sys.stderr,flush=True)
-        if not stopping[0]:time.sleep(1.0)  # upstream OnUnitInactiveSec=1s
-    notify_systemd('STOPPING=1')
-
-def main():
-    os.umask(0o077)
-    p=argparse.ArgumentParser(description='独立端口聚合限速（永久保存端口规则，与节点无关）')
-    subs=p.add_subparsers(dest='action',required=True)
-    x=subs.add_parser('install');x.add_argument('--iface');x.add_argument('--nft-only',action='store_true',help='仅使用 nft，禁用 tc 次级保护')
-    x=subs.add_parser('set');x.add_argument('port');x.add_argument('up_mbit');x.add_argument('down_mbit')
-    x=subs.add_parser('up');x.add_argument('port');x.add_argument('up_mbit')
-    x=subs.add_parser('down');x.add_argument('port');x.add_argument('down_mbit')
-    x=subs.add_parser('del');x.add_argument('port')
-    x=subs.add_parser('show');x.add_argument('port')
-    x=subs.add_parser('auto');auto_sub=x.add_subparsers(dest='auto_action',required=True)
-    y=auto_sub.add_parser('set');y.add_argument('port')
-    for flag in ('up','down','trigger','after','auto-up','auto-down','hold'):
-        y.add_argument('--'+flag,required=True)
-    y.add_argument('--cooldown',default='60s',help='恢复后冷却时间，默认 60s，可设 0s')
-    for name in ('status','off'):
-        y=auto_sub.add_parser(name);y.add_argument('port')
-    for name in ('list','report','audit','repair','watch','status','resident'):subs.add_parser(name)
-    try:
-        if os.geteuid():raise Error('请使用 root')
-        parsed=p.parse_args()
-        if parsed.action=='resident':resident_watch()
-        else:operate(parsed)
-    except (Error,OSError,ValueError,KeyError,TypeError) as e:
-        print('错误：',e,file=sys.stderr);sys.exit(1)
-
-if __name__=='__main__':main()
+        sys.exit(execute(parser().parse_args()))
+    except (Error, OSError, json.JSONDecodeError) as exc:
+        print(f'portbw: {exc}', file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)

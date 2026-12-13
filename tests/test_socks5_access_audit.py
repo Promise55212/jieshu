@@ -38,6 +38,26 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("socks -4 -p40007 -i0.0.0.0 -Deeth0", cfg)
         self.assertNotIn("passABC", cfg.split("logformat")[1])
 
+    def test_ip_show_does_not_initialize_tables(self):
+        args = core.parser().parse_args(["ip-show", "40007"])
+        for limit in (0, 2):
+            with self.subTest(limit=limit), \
+                    mock.patch.object(core, "locked", return_value=contextlib.nullcontext()), \
+                    mock.patch.object(core, "resolve_node", return_value=dict(self.node, phase="active", ip_limit=limit)), \
+                    mock.patch.object(core, "ensure_tables") as ensure, \
+                    mock.patch.object(core, "nft_table", side_effect=core.Fail("缺少 IP 限制表")) as query, \
+                    mock.patch.object(core, "cmd") as cmd, contextlib.redirect_stdout(io.StringIO()) as printed:
+                if limit:
+                    with self.assertRaisesRegex(core.Fail, "缺少 IP 限制表"):
+                        core.operate(args)
+                    query.assert_called_once_with(core.TABLE_IP)
+                else:
+                    core.operate(args)
+                    self.assertIn("未启用 IP 限制", printed.getvalue())
+                    query.assert_not_called()
+                ensure.assert_not_called()
+                cmd.assert_not_called()
+
     def test_old_config_compatibility_for_migration(self):
         cfg = core.proxy_config(self.node, self.settings, access_log=False)
         self.assertNotIn("S5AUDIT", cfg)

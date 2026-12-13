@@ -1,0 +1,24 @@
+name: portbw
+
+on:
+  push:
+    branches: [main]
+    paths: ['portbw*', 'tests/test_portbw_*.py', '.github/workflows/portbw.yml']
+  pull_request:
+    paths: ['portbw*', 'tests/test_portbw_*.py', '.github/workflows/portbw.yml']
+  workflow_dispatch:
+
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check release files
+        run: |
+          bash -n portbw-install.sh
+          python3 -m py_compile portbw.py
+          program_hash=$(sed -n 's/^program_hash=//p' portbw-install.sh)
+          unit_hash=$(sed -n 's/^unit_hash=//p' portbw-install.sh)
+          printf '%s  %s\n' "$program_hash" portbw.py "$unit_hash" portbw-tbf.service | sha256sum --check
+      - name: Replay measurements and exercise upgrade failures
+        run: python3 -B -m unittest discover -s tests -p 'test_portbw_*.py' -v

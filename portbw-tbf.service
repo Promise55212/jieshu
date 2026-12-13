@@ -1,0 +1,18 @@
+[Unit]
+Description=Per-port bandwidth shaping
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/portbw resident
+Restart=on-failure
+RestartSec=2
+StateDirectory=portbw-tbf
+StateDirectoryMode=0700
+RuntimeDirectory=portbw-tbf
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

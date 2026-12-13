@@ -1,13 +1,21 @@
-name: V4 candidate checks
+name: jieshu regression checks
 on:
   pull_request:
     paths:
-      - 'vless.sh'
+      - '*.sh'
+      - '*.py'
       - 'tests/**'
       - '.github/workflows/v4-candidate.yml'
   push:
     branches:
       - 'feature/v4-batch-candidate-20261016'
+      - 'main'
+      - 'fix/**'
+    paths:
+      - '*.sh'
+      - '*.py'
+      - 'tests/**'
+      - '.github/workflows/v4-candidate.yml'
   workflow_dispatch:
 
 permissions:
@@ -20,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Validate Bash source syntax
-        run: bash -n vless.sh
+        run: for script in *.sh; do bash -n "$script" || exit 1; done
       - name: Compile all Python tests
         run: python3 -m compileall -q tests
       - name: Run repository unit tests

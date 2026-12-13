@@ -96,6 +96,9 @@ HANDSHAKE_MAX="${HANDSHAKE_MAX:-180}"
 [[ -n "$WG_IF" && "$MARK" =~ ^[0-9]+$ && "$TABLE_ID" =~ ^[0-9]+$ && "$RULE_PRIORITY" =~ ^[0-9]+$ ]] \
   || vr_die "NAT meta 缺少策略路由参数"
 [[ "$HANDSHAKE_MAX" =~ ^[0-9]+$ ]] && (( HANDSHAKE_MAX >= 1 && HANDSHAKE_MAX <= 86400 )) || vr_die "HANDSHAKE_MAX 非法"
+if [[ -f "/etc/wireguard/${WG_IF}.jieshu/state.json" ]]; then
+  exec /usr/local/sbin/jieshu-wg ready "$WG_IF" "$MARK" "$TABLE_ID" "$RULE_PRIORITY" "$HANDSHAKE_MAX"
+fi
 systemctl is-active --quiet "wg-quick@${WG_IF}.service" || vr_die "wg-quick@${WG_IF} 未运行"
 [[ -x /usr/local/sbin/wg_nat_guard.sh ]] || vr_die "缺少 wg_nat_guard.sh"
 /usr/local/sbin/wg_nat_guard.sh "$WG_IF"
@@ -103,7 +106,8 @@ ROUTE_RESULT="$(ip route get 1.1.1.1 mark "$MARK" 2>/dev/null || true)"
 grep -qE "\bdev ${WG_IF}\b" <<<"$ROUTE_RESULT" \
   || vr_die "marked route 未走 ${WG_IF}"
 HS="$(wg show "$WG_IF" latest-handshakes 2>/dev/null | awk 'NF>=2{print $2}' | sort -nr | head -n1 || true)"
-[[ "$HS" =~ ^[0-9]+$ ]] && (( HS > 0 && $(date +%s) - HS <= HANDSHAKE_MAX )) \
+NOW="$(date +%s)"
+[[ "$HS" =~ ^[0-9]+$ ]] && (( HS > 0 && NOW >= HS && NOW - HS <= HANDSHAKE_MAX )) \
   || vr_die "WireGuard 握手不存在或已超过 ${HANDSHAKE_MAX}s"
 NAT_PREFLIGHT
 
@@ -435,9 +439,20 @@ declare -A FAILED_PORTS=()
 ATTEMPT=0
 while (( ATTEMPT < MAX_START_RETRIES )); do
   ATTEMPT=$((ATTEMPT + 1))
+  exec 6>/run/lock/jieshu-ports.lock
+  flock -w 15 6 || vr_die "端口管理锁繁忙"
+  blocked_ports="$(/usr/local/lib/jieshu-portstate.py blocked)" || vr_die "无法核对端口状态"
+  if [[ "$PORT_START" == "$PORT_END" ]]; then
+    /usr/local/lib/jieshu-portstate.py check "$PORT_START" || vr_die "指定端口无法使用"
+    blocked_ports="$(printf '%s\n' "$blocked_ports" | awk -v p="$PORT_START" '$0 != p')"
+  fi
   mapfile -t USED_PORTS < <(collect_used_ports | awk '/^[0-9]+$/ {print}' | sort -n -u)
   declare -A USED=()
   for p in "${USED_PORTS[@]}"; do USED["$p"]=1; done
+  while IFS= read -r blocked; do
+    [[ "$blocked" =~ ^[0-9]+$ ]] && USED["$blocked"]=1
+  done <<< "$blocked_ports"
+
   for p in "${!FAILED_PORTS[@]}"; do USED["$p"]=1; done
 
   PORT=""
@@ -458,6 +473,7 @@ while (( ATTEMPT < MAX_START_RETRIES )); do
 
   write_nat_config "$CFG" "$LISTEN_ADDR" "$PORT" "$UUID" "$SHORT_ID"
   if ! vr_test_xray_config "$CFG" /usr/local/bin/xray; then
+    flock -u 6
     rollback_current; FAILED_PORTS["$PORT"]=1; continue
   fi
 
@@ -470,6 +486,7 @@ while (( ATTEMPT < MAX_START_RETRIES )); do
     "IP_LIMIT=${IP_LIMIT}" "IP_STICKY_SECONDS=${IP_STICKY_SECONDS}" "LANDING=nat" \
     "WG_IF=${WG_IF}" "MARK=${MARK_DEC}" "TABLE_ID=${TABLE_ID}" "RULE_PRIORITY=${RULE_PRIORITY}" \
     "HANDSHAKE_MAX=${HANDSHAKE_MAX}"
+  flock -u 6
 
   cat >"$UNIT_FILE" <<UNIT
 [Unit]
