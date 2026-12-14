@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-program_hash=747d6c5435db71e8efdc6d02f6541405ac3198a70f8db8f4e18ce79fb422d7e3
-compatible_predecessors=(7c301add42b7ecc259b99ce3db0455538a4a8671bb7c28f9f900e71fca7d319c
+program_hash=c0cc2cc88fc5a4dd40ce12e29badd6657bd2e6c3b301902a2277e8af66cc8b01
+compatible_predecessors=(747d6c5435db71e8efdc6d02f6541405ac3198a70f8db8f4e18ce79fb422d7e3
+                         7c301add42b7ecc259b99ce3db0455538a4a8671bb7c28f9f900e71fca7d319c
                          951b2a615486f0991c82ef78e5d7e513cd7e13261920669cc4fc1414e050cf01)
 unit_hash=ef0bddf1146791b3e541bf7a0d78d55dd1c2f4892323c3331895998a61262c31
 payload=/usr/local/lib/portbw-tbf/portbw.py

@@ -2,6 +2,7 @@
 """Independent per-port bandwidth shaping for locally served TCP and UDP."""
 
 import argparse
+import copy
 from collections import deque
 from contextlib import contextmanager
 from decimal import Decimal, DecimalException
@@ -422,7 +423,7 @@ class Watcher:
                 state = statuses[direction]
                 rate = target(policy, direction, state)
                 q = current.get(ifb_name(port, direction), {})
-                key = (port, direction, policy['revision'])
+                key = (port, direction, policy['revision'], policy['base'][direction], state.get('sample_id'))
                 selected.add(key)
                 try:
                     settle = state.get('queue_settle_until')
@@ -632,6 +633,50 @@ def apply_port(config, port, policy, status=None):
         kernel.configure(port, d, target(policy, d, state), shaping_latency(policy, d, state))
 
 
+def edit_direction(config, port, direction, rate):
+    old = config["ports"][port]
+    auto = old.get("auto")
+    new = copy.deepcopy(old)
+    new["base"][direction] = rate
+    if auto and not all(0 < auto["limit"][d] < new["base"][d] for d in DIRS):
+        raise Error("自动模式要求基础速度大于降档速度，原策略未改变")
+    if old == new:
+        return
+    if not any(new["base"].values()):
+        return change_port(config, port, None)
+    # Preserve the revision and the other stream, including its in-memory window.
+    info = runtime()
+    before = copy.deepcopy(info)
+    states = status_for(info, port, old)
+    state = states[direction]
+    if state.get("error") or state.get("invalid_shape"):
+        raise Error("请先修复异常限速队列")
+    kernel = Kernel(config["iface"], prepare=True)
+    preflight_port(kernel, port, new)
+    original = state.copy()
+    state.update(sample_id=uuid.uuid4().hex, seconds=0, mbps=None)
+    state.pop("window_mbps", None)
+    def apply(policy, snapshot):
+        Kernel(config["iface"]).configure(port, direction, target(policy, direction, snapshot),
+                                          shaping_latency(policy, direction, snapshot))
+    try:
+        apply(new, state)
+        save_runtime(info)
+        config["ports"][port] = new
+        save(STATE, config, durable=True)
+    except (Error, OSError, ValueError, subprocess.SubprocessError):
+        config["ports"][port] = old
+        try:
+            save(STATE, config, durable=True)
+        finally:
+            try:
+                save_runtime(before)
+            finally:
+                apply(old, original)
+        raise
+    print(f"{port} 已更新，保留原限速模式")
+
+
 def change_port(config, port, new):
     ports = config['ports']
     old = ports.get(port)
@@ -808,6 +853,13 @@ def execute(args):
                 save_runtime(info)
             return 0
         port = args.port
+        existing = ports.get(port)
+        if existing is not None and ("owner" in existing and
+                (not isinstance(existing["owner"], str) or not re.fullmatch("[0-9a-f]{32}", existing["owner"]))):
+            raise Error("限速归属异常")
+        expected = os.environ.get("JIESHU_EXPECT_POLICY")
+        if expected is not None and json.loads(expected) != existing:
+            raise Error("原限速策略已改变，请重新确认")
         if args.cmd == "delete-owned":
             previous = ports.get(port)
             if not previous or previous.get("owner") != args.owner:
@@ -822,6 +874,9 @@ def execute(args):
         if args.cmd == 'set':
             new = policy_data({'up': args.up, 'down': args.down})
         elif args.cmd in DIRS:
+            if previous:
+                edit_direction(config, port, args.cmd, args.rate)
+                return 0
             base = ports.get(port, {'base': dict.fromkeys(DIRS, 0)})['base'].copy()
             base[args.cmd] = args.rate
             new = policy_data(base)

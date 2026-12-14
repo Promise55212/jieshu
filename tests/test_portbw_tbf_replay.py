@@ -138,17 +138,70 @@ class PolicyOwnerTest(unittest.TestCase):
                         ports[port] = policy
                     config = {"ports": ports}
                     change = Mock()
+                    edit = Mock()
                     args = portbw["parser"]().parse_args(operation)
                     with patch.dict(os.environ, {"JIESHU_RULE_OWNER": owner}), patch.dict(execute.__globals__, {
-                        "locked": nullcontext, "settings": lambda: config, "change_port": change,
+                        "locked": nullcontext, "settings": lambda: config, "change_port": change, "edit_direction": edit,
                     }):
                         if previous in (None, owner):
                             self.assertEqual(execute(args), 0)
-                            self.assertEqual(change.call_args.args[2]["owner"], owner)
+                            if previous and operation[0] in ("up", "down"):
+                                edit.assert_called_once_with(config, port, operation[0], 12000000)
+                            else:
+                                self.assertEqual(change.call_args.args[2]["owner"], owner)
                         else:
                             with self.assertRaisesRegex(portbw["Error"], "独立限速或其他节点"):
                                 execute(args)
                             change.assert_not_called()
+
+
+class DirectionEditTest(unittest.TestCase):
+    def setUp(self):
+        self.edit = portbw["edit_direction"]
+        self.policy = portbw["policy_data"]({"up":40, "down":50}, {
+            "limit":{"up":10,"down":15}, "trigger_bp":9500, "after":8, "hold":30, "cooldown":60})
+        self.policy["owner"] = "a"*32
+        self.config = {"iface":"test", "ports":{"41000":self.policy}}
+        self.info = {}
+        self.states = portbw["status_for"](self.info, "41000", self.policy)
+        self.states["down"].update(seconds=5, phase="monitor")
+        self.kernel = Mock()
+        self.save = Mock()
+        self.runtime = Mock()
+        ctx = patch.dict(self.edit.__globals__, Kernel=lambda *a, **kw:self.kernel,
+                         save=self.save, save_runtime=self.runtime, runtime=lambda:self.info)
+        ctx.start()
+        self.addCleanup(ctx.stop)
+
+    def test_preserves_deadlines_parameters_and_other_stream(self):
+        for phase in ("monitor", "hold", "cooldown"):
+            self.states["up"].update(seconds=4, phase=phase, until=200)
+            self.edit(self.config, "41000", "up", 60)
+            new = self.config["ports"]["41000"]
+            self.assertEqual(new, dict(self.policy, base={"up":60, "down":50}))
+            self.assertEqual(self.states["down"], {"phase":"monitor","seconds":5})
+            self.assertEqual(self.states["up"]["until"], 200)
+            self.assertEqual(self.states["up"]["seconds"], 0)
+            self.assertEqual(self.kernel.configure.call_args.args[2], 10 if phase=="hold" else 60)
+            self.config["ports"]["41000"] = self.policy
+
+    def test_unchanged_and_illegal_do_not_write(self):
+        self.edit(self.config, "41000", "up", 40)
+        for value in (0, 5, 10):
+            with self.assertRaises(portbw["Error"]):
+                self.edit(self.config, "41000", "up", value)
+        self.save.assert_not_called()
+        self.kernel.configure.assert_not_called()
+        self.runtime.assert_not_called()
+
+    def test_restore_policy_status_and_kernel_after_failure(self):
+        self.states["up"].update(seconds=4)
+        self.save.side_effect = [OSError("fsync"), None]
+        with self.assertRaises(OSError):
+            self.edit(self.config, "41000", "up", 60)
+        self.assertEqual(self.config["ports"]["41000"], self.policy)
+        self.assertEqual(self.runtime.call_args.args[0]["41000"]["dirs"]["up"], {"seconds":4})
+        self.assertEqual([c.args[2] for c in self.kernel.configure.call_args_list], [60, 40])
 
 
 class RateTransitionTest(unittest.TestCase):

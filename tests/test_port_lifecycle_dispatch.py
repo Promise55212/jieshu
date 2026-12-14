@@ -86,7 +86,9 @@ class PolicyDispatchTests(unittest.TestCase):
                         patch.object(policy, "read_policies", return_value={"40000": shaped}), \
                         patch.object(Path, "is_file", return_value=False), \
                         patch.object(Path, "exists", return_value=False), patch.object(policy, "run") as run:
-                    policy.cleanup(40000, owner)
+                    with patch.object(policy, "Inventory") as inventory:
+                        inventory.return_value.inspect.return_value = ({}, None)
+                        policy.cleanup(40000, owner)
                 if shaped.get("owner") == owner:
                     run.assert_called_once_with("portbw", "delete-owned", "40000", owner)
                 else:
