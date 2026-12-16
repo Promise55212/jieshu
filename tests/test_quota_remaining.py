@@ -35,7 +35,7 @@ class RemainingTests(unittest.TestCase):
 CASES = r'''
 set -Euo pipefail
 trap 'echo "failed at $LINENO: $BASH_COMMAND" >&2' ERR
-for path in /usr/local /run /var/lib; do mount -t tmpfs tmpfs "$path"; done
+for path in /usr/local /run /var/lib /root; do mount -t tmpfs tmpfs "$path"; done
 mkdir -p /usr/local/lib/vless-reality /run/lock
 ip link set lo up
 python3 - <<'PY'
@@ -126,6 +126,8 @@ for landing in local nat; do
   vr_pq_unlock
   check "$total"
   [[ $(vr_meta_get "$q" NEXT_RESET_EPOCH) == "$((start+2*step))" ]]
+  msg=$(PORT=$port GIB=60 bash jieshu-admin.sh quota-reset)
+  [[ $msg == *下次自动重置:* && $msg != *到期前无自动重置* ]]
   for f in "$t" "$q"; do
     vr_meta_commit_fields "$f" "DURATION_SECONDS=$((2*step))" "EXPIRE_EPOCH=$((start+2*step))"
   done
@@ -133,6 +135,9 @@ for landing in local nat; do
   msg=$(set_left 0.0)
   [[ $msg == *到期前无自动重置* && $(anchors) == "$before" ]]
   check 0
+  msg=$(PORT=$port GIB="" bash jieshu-admin.sh quota-reset)
+  [[ $msg == *到期前无自动重置* && $msg != *下次自动重置:* ]]
+  check "$total"
   for f in "$t" "$q"; do
     vr_meta_commit_fields "$f" "DURATION_SECONDS=$((step+1))" "EXPIRE_EPOCH=$((start+step+1))"
   done

@@ -61,6 +61,9 @@ for index,age in enumerate((0,1,2)):
     remaining('61',None)
     remaining('11.63',12487617413)
     remaining('0.0',0)
+    assert s.exhausted(s.node(n['id']))
+    remaining('0.0078125', 8388608)
+    assert not s.exhausted(s.node(n['id']))
     remaining('60',total)
 '''
 
@@ -100,6 +103,44 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(core.Fail):core.gib_bytes(v)
         for v in ('-1','NaN','1e99','1.0000001','abc',''):
             with self.assertRaises(core.Fail):core.gib_bytes(v,allow_zero=True)
+
+    def test_exact_legacy_cli_quantities(self):
+        self.assertEqual(core.gib_bytes('0.0078125'), 8 * 1024**2)
+        self.assertEqual(core.gib_bytes('0.000000000931322574615478515625'), 1)
+        self.assertEqual(core.gib_bytes('0.000001'), 1073)
+        for invalid in ('0.000000000931322574615478515624', '1.1234567', '1.2e1'):
+            with self.assertRaises(core.Fail):
+                core.gib_bytes(invalid)
+
+    def test_runtime_exhaustion_prevents_limit_transaction(self):
+        n = dict(self.node, phase='active', expires=4102444800, quota=dict(original=500, saved=400))
+        args = core.parser().parse_args(['limits-set', '40007', '--defaults', '--confirm'])
+        with mock.patch.object(core, 'ready', return_value=True), \
+                mock.patch.object(core, 'verify_proxycfg'), mock.patch.object(core, 'has_override', return_value=False), \
+                mock.patch.object(core, 'live_bytes', return_value=100), mock.patch.object(core, 'systemctl') as ctl, \
+                mock.patch.object(core, 'atomic_json') as write:
+            with self.assertRaisesRegex(core.Fail, '耗尽'):
+                core.set_limits(n, args)
+            self.assertNotIn('limit_pending', n)
+            write.assert_not_called()
+            ctl.assert_not_called()
+
+    def test_connect_fallback_checks_credentials_on_working_target(self):
+        def reply(code):
+            c = mock.Mock()
+            c.recv.side_effect = [b'\x05\x02', b'\x01\x00', bytes((5, code))]
+            return c
+        for responses in ((5, 0, 2), (5, 0, 0), (5, 4)):
+            clients = [reply(code) for code in (2, 2, *responses)]
+            with mock.patch.object(core.socket, 'create_connection', side_effect=clients) as connect:
+                if responses == (5, 0, 2):
+                    core.socks_handshake(self.node)
+                else:
+                    with self.assertRaises(core.Fail):
+                        core.socks_handshake(self.node)
+                self.assertEqual(connect.call_count, len(clients))
+                targets = [core.socket.inet_ntoa(c.sendall.call_args.args[0][4:8]) for c in clients[2:]]
+                self.assertEqual(targets, ['1.1.1.1'] + ['8.8.8.8'] * (len(responses)-1))
 
     def test_interrupted_config_rolls_back_without_reverting_usage(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(
