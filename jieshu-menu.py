@@ -232,6 +232,10 @@ def create_selected_node(app, api, path, templates, selected):
         env["PQ_GIB"] = spec["quota"]
     if spec["kind"] == "socks5":
         args = ["socks5", "add"]
+        if operation == "new" and api.confirm("自定义连接限制？默认用户并发及新建速率关闭，节点最大 512"):
+            spec["limits"] = edit_connections(api)
+        if "limits" in spec:
+            args += limit_flags(spec["limits"])
         if fixed:
             args += ["--port", fixed]
         if api.confirm("指定 SOCKS5 公网地址和端口映射？"):
@@ -402,11 +406,11 @@ def firewall_action(app, api, operation, label, selected_port, owned, owner):
                           policy=(sys.executable, "-I", app.source / "jieshu-portstate.py"))
 
 
-def auto_limit_options(api, *, after="45s", previous=None):
+def auto_limit_options(api, *, previous=None):
     parameters = (
-        ("up", "基础上传 Mbps", "40"), ("down", "基础下载 Mbps", "40"),
-        ("trigger", "触发阈值百分比", "100"), ("after", "连续触发时长（秒填 s，分钟填 m）", after),
-        ("auto-up", "降档上传 Mbps", "18"), ("auto-down", "降档下载 Mbps", "18"),
+        ("up", "基础上传 Mbps", "50"), ("down", "基础下载 Mbps", "50"),
+        ("trigger", "触发阈值百分比", "80"), ("after", "触发时长（秒填 s，分钟填 m）", "60s"),
+        ("auto-up", "降档上传 Mbps", "20"), ("auto-down", "降档下载 Mbps", "20"),
         ("hold", "保护时长（如 120s）", "120s"), ("cooldown", "冷却时长（如 0s）", "0s"),
     )
     if previous and previous.get("auto"):
@@ -416,6 +420,7 @@ def auto_limit_options(api, *, after="45s", previous=None):
         values.update({key: f"{auto[key]}s" for key in ("after", "hold", "cooldown")})
         values["trigger"] = f"{auto['trigger_bp']/100:g}"
         return {key: field(label, values[key]) for key, label, _ in parameters}
+    print("默认：基础 ↑50 ↓50 Mbps，80% 累计 60 秒，降至 ↑20 ↓20 Mbps，保护 120 秒，冷却 0 秒。")
     profile = choose("自动限速参数", [("使用默认值", "default"), ("自定义", "custom")])
     if not profile:
         return None
@@ -483,6 +488,33 @@ def batch_limit(app, api):
             print(f"未完成：{error}")
 
 
+def select_batch_targets(targets, before, policy_owner):
+    fresh, owned, independent, unknown = [], [], [], []
+    for node in targets:
+        p = node["port"]
+        if p not in before:
+            fresh.append(node)
+            continue
+        owner = policy_owner(before[p])
+        expected = node["meta"].get("PORTBW_OWNER") if node["kind"] == "hy2" else node.get("instance")
+        if owner == "-":
+            independent.append(p)
+        elif owner == expected and re.fullmatch("[0-9a-f]{32}", owner or ""):
+            owned.append(node)
+        else:
+            unknown.append(p)
+    print(f"未限速 {len(fresh)}，已有专属 {len(owned)}，跳过独立 {len(independent)}，跳过异常 {len(unknown)}")
+    for label, group in (("独立", independent), ("异常", unknown)):
+        if group:
+            print(label + "端口：" + "、".join(map(str, group)))
+    if not owned:
+        return fresh
+    print("已有专属端口：" + "、".join(str(n["port"]) for n in owned))
+    mode = choose("批量范围", [("仅设置未限速节点（推荐）", "new"),
+                              ("同时替换已有专属限速（含自定义）", "replace")])
+    return fresh + owned if mode == "replace" else fresh if mode == "new" else []
+
+
 def batch_limit_action(app, api, action):
     if action == "clear":
         policies = api.read(Path("/var/lib/portbw-tbf/policies.json")).get("ports", {})
@@ -510,11 +542,13 @@ def batch_limit_action(app, api, action):
         before = helper["read_policies"]()
     except (RuntimeError, KeyError, TypeError) as exc:
         raise api.Failure("无法核对已有策略") from exc
-    conflicts = [n["port"] for n in targets if n["port"] in before and
-                 helper["policy_owner"](before[n["port"]]) != n.get("instance")]
-    print(f"目标节点专属 {len(ports)} 个端口，独立或异常策略将拒绝覆盖 {len(conflicts)} 个：" + "、".join(conflicts))
-    options = auto_limit_options(api, after="60s")
-    if options is None or not api.confirm("为以下端口设置自动限速并重设其限速状态？"
+    targets = select_batch_targets(targets, before, helper["policy_owner"])
+    if not targets:
+        print("没有可应用的端口，未修改。")
+        return
+    ports = [int(n["port"]) for n in targets]
+    options = auto_limit_options(api)
+    if options is None or not api.confirm("为以下端口设置自动限速（参数变化时重设计时）？"
                                           + "、".join(map(str, sorted(ports)))):
         return
     args = auto_limit_args(options)
@@ -614,9 +648,50 @@ def manage_node(app, api, node):
             print(f"未完成：{error}")
 
 
+LIMIT_FIELDS = (("connections", "用户并发（0 关闭）", 0, 2048),
+                ("connection_rate", "每60秒新建连接（0 关闭）", 0, 4095),
+                ("maxconn", "节点最大连接数", 1, 4096))
+
+
+def limit_flags(values):
+    return ["--connections", str(values["connections"]), "--rate", str(values["connection_rate"]),
+            "--maxconn", str(values["maxconn"])]
+
+
+def edit_connections(api, previous=None):
+    values = dict(previous or {"connections": 0, "connection_rate": 0, "maxconn": 512})
+    for k, label, low, high in LIMIT_FIELDS:
+        values[k] = int(integer(api, label, low, high, default=str(values[k])))
+    if values["connections"] > values["maxconn"]:
+        raise api.Failure("用户并发不能高于节点最大连接数")
+    return values
+
+
+def connection_limits(api, execute, ref, confirm_change):
+    data = json.loads(execute("socks5", "limits", ref, capture=True))
+    old = {k: data[k] for k, *_ in LIMIT_FIELDS}
+    def summary(values):
+        return " / ".join(str(values[k] or "关闭") for k, *_ in LIMIT_FIELDS)
+    print("配置值（用户并发 / 每60秒新建 / 节点最大）：" + summary(old))
+    if data["pending"] or data["override"]:
+        print("有待恢复事务或服务覆盖，实际限制可能不同，请先核实。")
+        return
+    mode = choose("连接限制", [("修改参数（回车保留原值）", "edit"), ("恢复默认：关闭 / 关闭 / 512", "reset")])
+    if not mode:
+        return
+    new = edit_connections(api, old) if mode == "edit" else dict(connections=0, connection_rate=0, maxconn=512)
+    if new == old:
+        print("配置未变，无需重启。")
+        return
+    if confirm_change(f"{summary(old)} → {summary(new)}，仅重启此运行中的节点并断开现有连接，确认？"):
+        execute("socks5", "limits-set", ref, *limit_flags(new), "--confirm",
+                env={"JIESHU_EXPECT_LIMITS": json.dumps(old)})
+
+
 def node_action(app, api, node):
     p, name, socks = node["port"], node["id"], node["kind"] == "socks5"
     owner = node.get("instance")
+    ref = p if socks and name.isdecimal() else name
     scope = {"JIESHU_EXPECT_INSTANCE": owner} if owner else {}
 
     def execute(*args, env=None, **kwargs):
@@ -638,13 +713,17 @@ def node_action(app, api, node):
                         ("修改本期剩余流量", "quota-remaining"), ("删除节点", "delete")])
         if not socks:
             actions.append(("重设总配额并保留周期", "quota-reset"))
+    if socks:
+        actions.append(("SOCKS5 连接限制", "limits"))
     action = choose(f"管理 {name} · {p}", actions)
     if action is None:
         return False
     if owner and execute(POLICY, "identity", p, capture=True) != owner:
         print("节点实例已变化，请从总览重新选择。")
         return False
-    if action == "connections":
+    if action == "limits":
+        connection_limits(api, execute, ref, api.confirm)
+    elif action == "connections":
         report = execute("ss", "-Htn", "state", "established", f"( sport = :{p} )", capture=True)
         runpy.run_path(str(app.source / "jieshu-views.py"))["tcp_connections"](report, p)
     elif action == "logs":
@@ -653,50 +732,50 @@ def node_action(app, api, node):
         execute("journalctl", "--no-pager", "-u", unit, "-n", count, "-o", "short-iso", env={"TZ": "Asia/Shanghai"})
     elif action == "show":
         if socks:
-            result = execute("socks5", "show", name, capture=True, check=False)
+            result = execute("socks5", "show", ref, capture=True, check=False)
         else:
             result = execute("vless_audit.sh", *(("--tag", name) if not node["main"] else ()),
                              env={"COLUMNS": "240"}, capture=True, check=False)
         runpy.run_path(str(app.source / "jieshu-views.py"))["node_detail"](node, result)
     elif action == "link":
         if socks:
-            execute("socks5", "link", name)
+            execute("socks5", "link", ref)
         else:
             path = (Path("/root/vless_reality_vision_url.txt") if node["main"] else
                     Path("/var/lib/vless-reality/temp") / f"{name}.url")
             print(path.read_text(encoding="utf-8").strip())
     elif action == "ips":
         if socks:
-            execute("socks5", "ip-show", name)
+            execute("socks5", "ip-show", ref)
         else:
             runpy.run_path(str(app.source / "jieshu-views.py"))["vless_ip_view"](api, node)
     elif action == "ip-set":
         limit = integer(api, "最大来源 IP 数量", 1)
         sticky = integer(api, "占位秒数", 1, default="120")
-        execute(*(["socks5", "ip-set", name, limit, sticky] if socks else ["ip_set.sh", p, limit, sticky]))
+        execute(*(["socks5", "ip-set", ref, limit, sticky] if socks else ["ip_set.sh", p, limit, sticky]))
     elif action == "ip-del":
         if api.confirm(f"解除 {name} 的来源 IP 数量限制？"):
-            execute(*(["socks5", "ip-del", name] if socks else ["ip_del.sh", p]))
+            execute(*(["socks5", "ip-del", ref] if socks else ["ip_del.sh", p]))
     elif action == "quota":
         amount = decimal(api, "配额 GiB")
         if api.confirm(f"设置 {name} 的配额为 {amount} GiB；原命令可能重置当前用量。继续？"):
-            execute(*(["socks5", "pq-set", name, amount, "--confirm-reset"] if socks else ["pq_add.sh", p, amount]))
+            execute(*(["socks5", "pq-set", ref, amount, "--confirm-reset"] if socks else ["pq_add.sh", p, amount]))
     elif action == "quota-del":
         if api.confirm(f"解除 {name} 的配额并清除本期配额状态？"):
-            execute(*(["socks5", "pq-del", name] if socks else ["pq_del.sh", p]))
+            execute(*(["socks5", "pq-del", ref] if socks else ["pq_del.sh", p]))
     elif action == "renew":
         unit = choose("续期时长单位", [("分钟", 60), ("小时", 3600), ("天", 86400)])
         if unit:
             seconds = str(int(integer(api, "延长时长", 1, 2147483647 // unit)) * unit)
             if api.confirm(f"从端口 {p} 的原到期时间延长 {seconds} 秒？运行中的目标节点可能短暂断开。"):
-                args = ["socks5", "renew", name] if socks else ["vless_extend.sh", p]
+                args = ["socks5", "renew", ref] if socks else ["vless_extend.sh", p]
                 execute(*args, seconds, "--confirm")
     elif action in ("quota-reset", "quota-remaining", "quota-clear"):
         value = "" if action == "quota-clear" else decimal(
             api, "重置后配额 GiB" if action == "quota-reset" else "本期剩余 GiB")
         if api.confirm(f"为端口 {p} 执行此次配额变更？原周期与每日真实流量记录保留。"):
             if socks:
-                execute("socks5", "pq-clear" if action == "quota-clear" else "pq-remaining", name,
+                execute("socks5", "pq-clear" if action == "quota-clear" else "pq-remaining", ref,
                         *([value] if value else []), "--confirm-reset")
             else:
                 env = {"PORT": p, "LEFT_GIB" if action == "quota-remaining" else "GIB": value}
@@ -723,7 +802,7 @@ def node_action(app, api, node):
     elif action == "delete":
         if api.confirm(f"永久删除节点 {name}（端口 {p}）及其配额和 IP 限制？"):
             if socks:
-                execute("socks5", "del", name)
+                execute("socks5", "del", ref)
             else:
                 execute("vless_cleanup_one.sh", name, env={"FORCE": "1"})
             return False

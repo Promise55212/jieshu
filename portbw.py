@@ -19,6 +19,8 @@ import uuid
 
 
 DIRS = ('up', 'down')
+AUTO_DEFAULTS = dict(up=50_000_000, down=50_000_000, trigger=8000, after=60,
+                     auto_up=20_000_000, auto_down=20_000_000, hold=120, cooldown=0)
 HOOK = {'up': 'ingress', 'down': 'egress'}
 FIELD = {'up': 'dst_port', 'down': 'src_port'}
 MATCHES = ((120, 'ip', 'tcp'), (121, 'ip', 'udp'),
@@ -796,12 +798,13 @@ def parser():
     auto = cmds.add_parser('auto').add_subparsers(dest='auto_cmd', required=True)
     new = auto.add_parser('set')
     new.add_argument('port', type=port_argument)
+    new.add_argument('--defaults', action='store_true', help='50/50 Mbps，80%%，60s，20/20 Mbps，保护120s，冷却0s')
     for d in ('up', 'down', 'auto-up', 'auto-down'):
-        new.add_argument(f'--{d}', type=rate_argument, required=True)
-    new.add_argument('--trigger', type=percent_argument, required=True)
-    new.add_argument('--after', type=time_argument, required=True)
-    new.add_argument('--hold', type=time_argument, required=True)
-    new.add_argument('--cooldown', type=time_argument, default=60)
+        new.add_argument(f'--{d}', type=rate_argument)
+    new.add_argument('--trigger', type=percent_argument)
+    new.add_argument('--after', type=time_argument)
+    new.add_argument('--hold', type=time_argument)
+    new.add_argument('--cooldown', type=time_argument)
     auto.add_parser('off').add_argument('port', type=port_argument)
     view = auto.add_parser('status')
     view.add_argument('port', type=port_argument)
@@ -831,7 +834,21 @@ def run_watcher(single):
             time.sleep(max(0, 1.035 - (clock()-start)))
 
 
+def auto_parameters(args):
+    if args.defaults:
+        if any(getattr(args, k) is not None for k in AUTO_DEFAULTS):
+            raise Error('--defaults 不能与自定义参数混用')
+        vars(args).update(AUTO_DEFAULTS)
+    else:
+        if args.cooldown is None:
+            args.cooldown = AUTO_DEFAULTS['cooldown']
+        if any(getattr(args, k) is None for k in AUTO_DEFAULTS):
+            raise Error('请指定 --defaults 或提供完整自定义参数（仅 --cooldown 可省略）')
+
+
 def execute(args):
+    if args.cmd == 'auto' and args.auto_cmd == 'set':
+        auto_parameters(args)
     if args.cmd in ('watch', 'resident'):
         return run_watcher(args.cmd == 'watch')
     with locked():

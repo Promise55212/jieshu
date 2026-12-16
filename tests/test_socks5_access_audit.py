@@ -5,6 +5,9 @@ import importlib.util
 import io
 import pathlib
 import sys
+import tempfile
+import subprocess
+import os
 import unittest
 from unittest import mock
 
@@ -21,6 +24,47 @@ core = load_module("socks5", "socks5.py")
 audit = load_module("socks5_audit", "socks5-audit.py")
 
 
+QUOTA_CASE = r'''
+import time
+import socks5 as s
+now=int(time.time())
+total=60*1024**3
+s.ensure_tables()
+for index,age in enumerate((0,1,2)):
+    p=46521+index
+    created=now-100
+    expires=created+(s.D30+3600 if age else 7200)
+    if age==2:
+        created-=s.D30
+    n=dict(id='trial'+str(p),port=p,instance='a'*32,phase='active',created=created,
+           expires=expires,ip_limit=0,sticky=120,pending=False,pending_ip=False,
+           quota=dict(original=total,saved=0,reset_at=created+s.D30 if age else 0))
+    f=s.nodefile(n['id'])
+    s.atomic_json(f,n)
+    s.apply_ip(n)
+    s.apply_quota(n)
+    def remaining(amount, expected):
+        snapshot=f.read_bytes()
+        args=s.parser().parse_args(['pq-remaining',str(p),amount,'--confirm-reset'])
+        try:s.operate(args)
+        except s.Fail:
+            if expected is not None:raise
+            assert f.read_bytes()==snapshot
+            return
+        assert expected is not None
+        new=s.node(n['id'])
+        assert new['quota']==dict(n['quota'], saved=total-expected)
+        assert s.ready(new) and s.live_bytes(new)==0
+    if age==2:
+        remaining('1',None)
+        continue
+    remaining('61',None)
+    remaining('11.63',12487617413)
+    remaining('0.0',0)
+    remaining('60',total)
+'''
+
+
 class ConfigTests(unittest.TestCase):
     def setUp(self):
         self.node = {
@@ -28,6 +72,62 @@ class ConfigTests(unittest.TestCase):
             "maxconn": 128, "connections": 64, "id": "s5-demo",
         }
         self.settings = {"wan_if": "eth0"}
+
+    def test_new_defaults_and_per_user_limits(self):
+        parse = core.parser().parse_args
+        args = parse(['add','--seconds','900'])
+        params = core.requested_limits(args, core.NEW_LIMITS)
+        self.assertEqual(params, dict(connections=0, connection_rate=0, maxconn=512))
+        text = core.proxy_config(dict(self.node, **params), self.settings)
+        self.assertNotIn('connlim ', text)
+        self.assertIn('maxconn 512', text)
+        self.assertIn('auth strong', text)
+        old = core.limits(self.node)
+        for flag, val, key in [('--connections','0','connections'),('--rate','300','connection_rate'),
+                               ('--maxconn','256','maxconn')]:
+            result = core.requested_limits(parse(['limits-set','40007',flag,val]), old)
+            self.assertEqual(result, dict(old, **{key:int(val)}))
+        for flags in [['--maxconn','0'],['--connections','129'],['--rate','-1'],
+                      ['--rate','4096'],['--defaults','--rate','300'],[]]:
+            with self.assertRaises(core.Fail):
+                core.requested_limits(parse(['limits-set','40007',*flags]), old)
+        self.assertEqual(core.requested_limits(parse(['limits-set','40007','--defaults']),old),params)
+
+    def test_quota_fraction_and_zero(self):
+        self.assertEqual(core.gib_bytes('11.63'),12487617413)
+        for v in ('0','0.0','0.000000'):
+            self.assertEqual(core.gib_bytes(v,allow_zero=True),0)
+            with self.assertRaises(core.Fail):core.gib_bytes(v)
+        for v in ('-1','NaN','1e99','1.0000001','abc',''):
+            with self.assertRaises(core.Fail):core.gib_bytes(v,allow_zero=True)
+
+    def test_interrupted_config_rolls_back_without_reverting_usage(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.multiple(
+                core, STATE=pathlib.Path(tmp), CONF=pathlib.Path(tmp), BIN=sys.executable):
+            core.atomic_json(core.CONF/'settings.json', self.settings)
+            original = dict(self.node, instance='a'*32, quota=dict(saved=70), expires=4102444800)
+            journal = dict(core.limits(original), instance=original['instance'], active=False, had_rate=False)
+            pending = dict(original, **core.NEW_LIMITS, limit_pending=journal)
+            for cfg in (original, pending):
+                n = dict(pending, quota=dict(saved=98))
+                core.make_user(cfg, self.settings)
+                core.atomic_json(core.nodefile(n['id']), n)
+                with mock.patch.object(core,'has_override',return_value=False):
+                    core.rollback_limits(n)
+                self.assertEqual(core.node(n['id']), dict(original, quota=dict(saved=98)))
+                core.verify_proxycfg(n)
+            for bad in (dict(pending, instance='b'*32), pending):
+                core.proxycfg(bad['id']).write_text('unknown configuration')
+                with mock.patch.object(core,'has_override',return_value=False), self.assertRaises(core.Fail):
+                    core.rollback_limits(bad)
+                self.assertEqual(core.proxycfg(bad['id']).read_text(),'unknown configuration')
+
+    @unittest.skipUnless(getattr(os, "geteuid", lambda: 1)() == 0, "requires root and nftables")
+    def test_real_remaining_and_rejection_under_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["unshare","-n","python3","-B","-c",QUOTA_CASE],cwd=ROOT,
+                           env=dict(PATH=os.environ["PATH"], S5_STATE=tmp, S5_RUN=tmp, S5_CONF=tmp),
+                           check=True, timeout=45)
 
     def test_default_audit_enabled(self):
         cfg = core.proxy_config(self.node, self.settings)

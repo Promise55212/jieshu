@@ -729,7 +729,7 @@ SOCKS_DETAIL = {
     "port": "本机端口", "public_port": "公网端口", "public_host": "公网地址",
     "username": "用户名", "created": "创建（北京时间）", "expires": "到期（北京时间）",
     "seconds": "配置有效期", "ip_limit": "限制来源 IP 数", "sticky": "占位时长",
-    "connections": "连接数限制", "maxconn": "最大连接数", "quota": "流量配额",
+    "connections": "用户并发", "connection_rate": "每60秒新建连接", "maxconn": "最大连接数", "quota": "流量配额",
     "pending": "配额待恢复", "pending_ip": "IP 限制待恢复", "phase": "节点阶段",
     "protection_ready": "防护就绪", "ip_active": "当前占位数", "unit_active": "服务运行",
     "original": "总配额", "saved": "已保存用量", "reset_at": "下次重置（北京时间）",
@@ -780,6 +780,10 @@ def socks_detail(data):
                 display = "不限量" if key == "quota" else "未知"
             elif isinstance(item, bool):
                 display = "是" if item else "否"
+            elif key in ("connections", "connection_rate") and item == 0:
+                display = "关闭"
+            elif key == "reset_at" and type(item) is int and (item == 0 or item >= data["expires"]):
+                display = "到期前无自动重置"
             elif type(item) is int and key in ("created", "expires", "reset_at"):
                 display = timestamp(item) if item else "未设置"
             elif type(item) is int and key in ("seconds", "sticky"):

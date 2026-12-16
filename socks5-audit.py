@@ -299,7 +299,10 @@ def display_error_details(port: int, days: int, unit: str, *,
     print("【所有错误码汇总：统计整个查询时间段】")
     if codes:
         for err, count in sorted(codes.items(), key=lambda x: (-x[1], x[0])):
-            print(f"  错误码={err:05d} | {count} 次")
+            hint = {10: "连接或流量限制（无法细分并发与速率）", 92: "已建立连接超时",
+                    95: "客户端或网络异常关闭", 96: "目标端或网络异常关闭",
+                    100: "目标解析失败"}.get(err, "请结合具体请求排查")
+            print(f"  错误码={err:05d} | {count} 次 | {hint}")
     else:
         print("暂无非零错误码记录")
     print(f"【最近错误详情：显示 {len(details)} / {errors} 条】")

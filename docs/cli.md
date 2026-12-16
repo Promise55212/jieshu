@@ -486,30 +486,23 @@ TZ=Asia/Shanghai journalctl -u pq-reset.service -n 50 --no-pager
 
 portbw 使用 Linux TBF 队列对指定的本机端口限速，上传和下载分别控制。首次使用请先[安装 portbw](#portbw-install)。
 
-### 自动限速标准：40→18 Mbps，持续 45 秒触发
+### 自动限速默认值 50 → 20 Mbps
 
-在实际需要限速的服务器执行；示例端口为 `40000`。整行复制即可：
+默认基础上传和下载均为 50 Mbps。按方向独立累计达到 80% 的时间，满 60 秒后该方向降至 20 Mbps，保护 120 秒，持续高负载可续期，恢复后冷却 0 秒。沿用原有采样窗口和短暂波动容差。升级不会启用新策略或改写已有策略。
+
+单节点和批量菜单可使用默认值或自定义参数。批量先预览，推荐仅设置尚未限速的节点。只有明确选择替换时才更新已有专属策略，独立及异常归属跳过。批次逐端口提交，失败端口单独报告。
+
+底层 `portbw auto set 40000 --defaults` 对指定本机端口显式应用默认值，无归属的新建策略是独立限速。需要节点专属请使用管理菜单。自定义模式必须给出除 `--cooldown` 以外的全部参数，省略冷却按 `0s` 处理。旧脚本需要原有一分钟冷却时请显式指定 `--cooldown 60s`。
 
 ```bash
-portbw auto set 40000 --up 40 --down 40 --trigger 100 --after 45s --auto-up 18 --auto-down 18 --hold 120s --cooldown 0s
+portbw auto set 40000 --up 50 --down 50 --trigger 80 --after 60s --auto-up 20 --auto-down 20 --hold 120s --cooldown 0s
 ```
 
 <a id="portbw-batch"></a>
 
-#### portbw 批量操作（每项一行）
+#### portbw 批量操作
 
-在运行 VLESS 节点的 VPS 的 root SSH 终端执行。使用本仓库配套安装器安装的 `portbw`。按需要展开一项，复制整行。
-
-<details>
-<summary>批量开启 VLESS NAT 自动限速（默认 60 秒触发）</summary>
-
-扫描本机标记为 `LANDING=nat` 的 VLESS 临时节点。只改下面命令开头的参数。`UP` / `DOWN` 是基础上传 / 下载限速，`AUTO_UP` / `AUTO_DOWN` 是触发后的限速，单位均为 Mbps。`TRIGGER` 是基础限速的百分比，`AFTER` 是连续触发时间，`HOLD` 是滚动保护时间，`COOLDOWN` 是冷却时间，时长须带单位（如 `60s`）。降速值须低于对应的基础限速。参数一致且规则健康时，重复执行保留当前计时。
-
-```bash
-UP=40 DOWN=40 TRIGGER=100 AFTER=60s AUTO_UP=18 AUTO_DOWN=18 HOLD=120s COOLDOWN=0s env -u PORTBW_STATE_DIR -u PORTBW_RUN_DIR flock -w 120 /run/vless-reality/temp.lock python3 -IB -c 'exec("import os\nfrom pathlib import Path\nimport re\nimport subprocess\nimport sys\n\ncli = Path(\"/usr/local/sbin/portbw\")\nif os.geteuid() != 0:\n    sys.exit(\"请在 VPS 的 root SSH 终端执行。\")\nif cli.resolve() != Path(\"/usr/local/lib/portbw-tbf/portbw.py\") or not cli.is_file():\n    sys.exit(\"请先安装 jieshu 的 portbw。\")\n\n\ndef main():\n    ports = {}\n    protected = {22, 443}\n    connection = os.environ.get(\"SSH_CONNECTION\", \"\").split()\n    if len(connection) == 4 and connection[-1].isdigit():\n        protected.add(int(connection[-1]))\n    for path in sorted(Path(\"/var/lib/vless-reality/temp\").glob(\"vless-temp-*.env\")):\n        if path.is_symlink() or not path.is_file():\n            raise ValueError(f\"异常节点文件 {path.name}\")\n        values = {}\n        for line in path.read_text(encoding=\"utf-8\").splitlines():\n            key, _, value = line.partition(\"=\")\n            if key in (\"PORT\", \"LANDING\"):\n                if key in values:\n                    raise ValueError(f\"{path.name} 的 {key} 重复\")\n                values[key] = value\n        value = values.get(\"PORT\", \"\")\n        if not re.fullmatch(r\"[1-9][0-9]{0,4}\", value) or int(value) > 65535:\n            raise ValueError(f\"{path.name} 端口格式无效\")\n        port = int(value)\n        landing = values.get(\"LANDING\", \"\")\n        if landing not in (\"\", \"local\", \"nat\") or (not landing and path.name.startswith((\"vless-temp-nat-\", \"vless-temp-sync-nat-\"))):\n            raise ValueError(f\"{path.name} 的出口类型不明确\")\n        if port in ports:\n            raise ValueError(f\"端口 {port} 对应多个节点\")\n        ports[port] = landing == \"nat\"\n    targets = sorted(port for port, nat in ports.items() if nat)\n    if not targets:\n        print(\"没有 LANDING=nat 的 VLESS 节点。\")\n        return\n    if protected.intersection(targets):\n        raise ValueError(\"NAT 清单包含 SSH 或默认主节点的受保护端口\")\n    parameters = (\"UP\", \"DOWN\", \"TRIGGER\", \"AFTER\", \"AUTO_UP\", \"AUTO_DOWN\", \"HOLD\", \"COOLDOWN\")\n    options = []\n    for key in parameters:\n        options.extend((\"--\" + key.lower().replace(\"_\", \"-\"), os.environ[key]))\n    for port in targets:\n        subprocess.run([str(cli), \"auto\", \"set\", str(port), *options], check=True)\n\n\ntry:\n    main()\nexcept (OSError, ValueError, subprocess.CalledProcessError) as exc:\n    sys.exit(f\"批量操作停止：{exc}\")\n")'
-```
-
-</details>
+从管理菜单进入「端口限速」下的「批量限速」，按普通、WG-NAT 或 SOCKS5 分类确认本机端口。不要直接循环运行独立端口命令覆盖现有节点。
 
 <details>
 <summary>解除本机全部 portbw 限速</summary>
@@ -536,13 +529,13 @@ bash /root/portbw-install.sh uninstall
 <details>
 <summary>自动限速参数、恢复规则与关闭自动模式</summary>
 
-上传和下载分别触发。`--trigger 100` 启用饱和判断。以 40 Mbps 为例，最近 45 秒的服务端平均速率须达到 38 Mbps（基础速度的 95%），且至少 80% 的时间有排队压力。短时跌速仍计入平均值。阈值小于 100% 时，按指定百分比累计达标时间。示例中的保护时间为 120 秒，高负载会续期。恢复后零冷却，再次触发时重新计时。手动 `set/up/down` 会关闭该端口的自动模式。删除节点后，独立限速规则用 `portbw del` 移除。限速匹配本机监听端口。
+上传和下载分别触发。`--trigger 100` 启用饱和判断。以 40 Mbps 为例，最近 45 秒的服务端平均速率须达到 38 Mbps（基础速度的 95%），且至少 80% 的时间有排队压力。短时跌速仍计入平均值。阈值小于 100% 时，按指定百分比累计达标时间。示例中的保护时间为 120 秒，高负载会续期。恢复后零冷却，再次触发时重新计时。手动 `set` 会关闭自动模式，`up/down` 保留原模式。删除节点后，独立限速规则用 `portbw del` 移除。限速匹配本机监听端口。
 
 同一端口的 TCP/UDP、IPv4/IPv6 共用上传上限和下载上限。静态限速中 `0` 表示该方向不限速。
 
 实际吞吐可能受协议开销、丢包和瞬时突发影响，不能要求客户端每一瞬间都精确等于配置值。
 
-自动模式只有 `--cooldown` 可省略，默认 `60s`；零冷却必须明确填 `--cooldown 0s`，其他自动参数均必填。两方向均须满足 `0 < 降速值 < 基础速度`；`--trigger` 的单位为百分比，不是 Mbps。
+两方向均须满足 `0 < 降速值 < 基础速度`；`--trigger` 的单位为百分比，不是 Mbps。
 
 设置后用 `portbw report` 核对；需要采样进度或内核故障检查时，见[补充查询](#advanced-queries)。
 
@@ -587,6 +580,22 @@ portbw del 40001        # 仅取消端口限速，不删除 VLESS 节点
 
 </details>
 
+### SOCKS5 连接限制与余额
+
+新节点默认关闭用户并发和新建速率限制，每个节点最多 512 个连接。关闭用户级限制会增加突发短连接造成的资源压力。可在创建时自定义，也可在单节点菜单选择「SOCKS5 连接限制」。已有节点升级不会自动放宽，旧节点未记录速率时沿用每 60 秒 120 次。
+
+```bash
+socks5 limits 41004
+socks5 limits-set 41004 --connections 128 --rate 300 --maxconn 256 --confirm
+socks5 limits-set 41004 --rate 0 --confirm
+socks5 limits-set 41004 --defaults --confirm
+socks5 pq-remaining 41004 1.23 --confirm-reset
+```
+
+创建命令 `socks5 add` 也接受这三个选项。用户并发 0～2048，速率 0～4095 次/60 秒，两者为 0 时不生成相应限制。速率采用 3proxy 的衰减计数。最大连接数 1～4096，不得低于用户并发。只修改指定项，值不变不重启。修改会重启正在运行的目标节点，断开已有连接。待恢复的限制修改可由 `socks5 watch` 回退。若有外部 systemd 覆盖，先核对实际启动配置，程序不会删除覆盖或替你接管。错误码 00010 不能单独区分并发与速率限制。
+
+有配额的短期节点也能修改余额。GiB 最多六位小数，向下取整至字节。剩余为零时阻断，恢复正数后解除配额阻断。总额、原重置锚点及每日真实统计保留。
+
 <details>
 <summary>SOCKS5：修改配额、IP 限制及主动恢复防护</summary>
 
@@ -626,9 +635,9 @@ socks5 pq-del 41004                 # 取消总配额（不限流量）
 socks5 watch
 ```
 
-SOCKS5 与 VLESS 使用**同一套独立 `portbw` 限速方法**，无需重复设置命令。请在**实际运行 SOCKS5 的家宽主机**先按[安装 portbw](#portbw-install)完成安装，再按[端口限速](#portbw)设置；把自动限速示例里的 `40000` 改成 SOCKS5 的**本机监听端口**（如 `41004`），即可使用相同的静态限速或 **40→18 Mbps、100% 持续 45 秒、滚动保护 120 秒、零冷却**的自动限速。查询所有端口时，同样使用前文的 `portbw report`。
+SOCKS5 与 VLESS 使用同一套 `portbw` 限速组件，无需重复设置命令。请在**实际运行 SOCKS5 的家宽主机**先按[安装 portbw](#portbw-install)完成安装，再按[端口限速](#portbw)设置；把自动限速示例里的 `40000` 改成 SOCKS5 的**本机监听端口**（如 `41004`），即可使用相同的静态限速或 **40→18 Mbps、100% 持续 45 秒、滚动保护 120 秒、零冷却**的自动限速。查询所有端口时，同样使用前文的 `portbw report`。
 
-**注意：** 如果路由器把公网端口 `51004` 映射到家宽主机的 `41004`，限速应设置在本机端口 **`41004`**，不是公网端口 `51004`。SOCKS5 仅支持 TCP CONNECT，不支持 UDP ASSOCIATE；`portbw` 独立按本机端口管理 TCP+UDP。SOCKS5 账号创建、到期、删除均不会自动增删 `portbw` 规则；SOCKS5 的账号、配额与 portbw 的限速策略各自独立。
+**注意：** 如果路由器把公网端口 `51004` 映射到家宽主机的 `41004`，限速应设置在本机端口 **`41004`**，不是公网端口 `51004`。SOCKS5 仅支持 TCP CONNECT，不支持 UDP ASSOCIATE；`portbw` 独立按本机端口管理 TCP+UDP。SOCKS5 账号到期、删除不会自动清理独立 `portbw` 规则；节点专属策略由节点清理流程按实例处理。
 
 </details>
 
