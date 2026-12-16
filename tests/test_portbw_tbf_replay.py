@@ -12,6 +12,21 @@ with patch.object(Path, 'read_text', return_value='test-boot'):
     portbw = runpy.run_path(str(SOURCE))
 
 
+class DefaultLimitTests(unittest.TestCase):
+    def test_cli_defaults_and_custom(self):
+        def parse(*flags):
+            args = portbw['parser']().parse_args(['auto','set','42001',*flags])
+            portbw['auto_parameters'](args)
+            return tuple(getattr(args,k) for k in portbw['AUTO_DEFAULTS'])
+        self.assertEqual(parse('--defaults'),(50000000,50000000,8000,60,20000000,20000000,120,0))
+        custom = ['--up','40','--down','45','--auto-up','15','--auto-down','20',
+                  '--trigger','75','--after','30s','--hold','2m']
+        self.assertEqual(parse(*custom),(40000000,45000000,7500,30,15000000,20000000,120,0))
+        self.assertEqual(parse(*custom,'--cooldown','30s')[-1],30)
+        for flags in [[],['--defaults','--up','20'],custom[:-2]]:
+            with self.assertRaises(portbw['Error']):parse(*flags)
+
+
 class SaturationTest(unittest.TestCase):
     def test_repeated_short_dips_are_included_in_the_average(self):
         window = portbw['Saturation'](60)

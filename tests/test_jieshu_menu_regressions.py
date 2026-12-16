@@ -136,8 +136,8 @@ class MenuTests(unittest.TestCase):
         self.assertEqual([int(action.args[0].rsplit("？", 1)[1]) for action in api.confirm.call_args_list[:3]],
                          [52000, 52001, 52002])
         self.assertEqual(api.confirm.call_count, 3)
-        expected = ("--up", "40", "--down", "40", "--trigger", "100", "--after", "60s",
-                    "--auto-up", "18", "--auto-down", "18", "--hold", "120s", "--cooldown", "0s")
+        expected = ("--up", "50", "--down", "50", "--trigger", "80", "--after", "60s",
+                    "--auto-up", "20", "--auto-down", "20", "--hold", "120s", "--cooldown", "0s")
         self.assertEqual(owned.call_args_list, [
             call(api, port, "portbw", "auto", "set", port, *expected, owner=INSTANCE, env={"JIESHU_EXPECT_POLICY": "null"})
             for port in ("52000", "52001", "52002")
