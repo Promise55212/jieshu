@@ -25,7 +25,7 @@ import unicodedata
 import urllib.request
 import urllib.error
 from urllib.parse import quote
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 STATE = Path(os.getenv('S5_STATE', '/var/lib/socks5-manager'))
 CONF = Path(os.getenv('S5_CONF', '/etc/socks5-manager'))
@@ -152,14 +152,22 @@ def num(value, label, lower, upper):
 
 def gib_bytes(value, *, allow_zero=False):
     if value is None: return None
-    if not re.fullmatch(r'[0-9]{1,10}(?:\.[0-9]{1,6})?', str(value)):
-        raise Fail('配额需要非负数字，最多六位小数')
-    try: n=Decimal(str(value)); b=n*Decimal(1024**3)
-    except InvalidOperation: raise Fail('PQ_GIB 必须为正数')
-    if allow_zero and n == 0:return 0
-    if not n.is_finite() or b<1 or b>Decimal('9000000000000000000'):
+    match = re.fullmatch(r'([0-9]{1,10})(?:\.([0-9]+))?', str(value))
+    if not match:
+        raise Fail('配额需要非负十进制数字')
+    whole, fraction = match.groups('')
+    # 1 byte = 2^-30 GiB. Beyond menu precision keep exact legacy CLI amounts.
+    fraction = fraction.rstrip('0')
+    if len(fraction) > 30:
+        raise Fail('超过六位小数的配额必须能精确换算为整数字节')
+    size, remainder = divmod(int(whole + fraction) * 1024**3, 10**len(fraction))
+    if len(fraction) > 6 and remainder:
+        raise Fail('超过六位小数的配额必须能精确换算为整数字节')
+    if allow_zero and size == remainder == 0:
+        return 0
+    if not 1 <= size <= 9000000000000000000:
         raise Fail('PQ_GIB 必须是正数，向下取整后至少为一字节，且不能溢出')
-    return int(b)
+    return size
 
 def connection_link(n):
     """Create a portable URI for clients that support socks5:// imports."""
@@ -1290,7 +1298,7 @@ def socks_handshake(n):
     # 必须实际请求公网目标，才能验证错误密码无法使用代理。
     phase = '公网 CONNECT 认证检查'
 
-    def can_connect(password):
+    def can_connect(password, target):
         try:
             c, auth_reply = login(password)
         except (ConnectionResetError, BrokenPipeError) as exc:
@@ -1310,28 +1318,26 @@ def socks_handshake(n):
 
             request = (
                 bytes([5, 1, 0, 1])
-                + socket.inet_aton('1.1.1.1')
+                + socket.inet_aton(target)
                 + (443).to_bytes(2, 'big')
             )
             try:
                 c.sendall(request)
                 reply = recv_exact(c, 2)
-            except (Fail, OSError) as exc:
-                if password == n['password']:
-                    raise Fail(f'正确密码 CONNECT 阶段异常：{type(exc).__name__}: {exc}') from exc
+            except (Fail, OSError):
                 return False
 
             if reply[0] != 5:
                 raise Fail(f'SOCKS5 CONNECT 回复格式异常：{reply.hex()}')
-            if password == n['password'] and reply[1] != 0:
-                raise Fail(f'正确密码 CONNECT 收到拒绝码：REP=0x{reply[1]:02x}')
             return reply[1] == 0
 
-    if not can_connect(n['password']):
-        raise Fail('正确密码无法 CONNECT 1.1.1.1:443，检查出口网络或 3proxy ACL')
-
-    if can_connect(n['password'] + '!invalid'):
-        raise Fail('安全错误：错误密码可以 CONNECT 公网，拒绝创建账号')
+    # Retry only the public CONNECT phase. Check rejection on the same reachable target.
+    for target in ('1.1.1.1', '8.8.8.8'):
+        if can_connect(n['password'], target):
+            if can_connect(n['password'] + '!invalid', target):
+                raise Fail('安全错误：错误密码可以 CONNECT 公网')
+            return
+    raise Fail('两个公网目标均未通过 CONNECT 检查，请核对出口网络、连接限制及 3proxy ACL')
 
 
 def do_del(n, *, stop_post=False):
@@ -1365,14 +1371,23 @@ def has_override(n):
     return bool(systemctl('show',service(n),'-p','DropInPaths','--value').strip())
 
 
-def verify_running(n):
+def exhausted(n):
+    return n['quota'] is not None and live_bytes(n) >= quota_remaining(n)
+
+
+def verify_running(n, *, blocked=False):
     # Type=simple can report active before the listener is ready.
     for _ in range(40):
         if systemctl('is-active','--quiet',service(n),required=False) is not None:
-            with socket.socket() as sock:
-                sock.settimeout(.25)
-                if sock.connect_ex(('127.0.0.1',n['port'])) == 0:
+            if blocked:
+                # An exhausted quota deliberately drops loopback probes as well.
+                if '"3proxy"' in cmd(['ss', '-Hlntp', f"sport = :{n['port']}"]):
                     return
+            else:
+                with socket.socket() as sock:
+                    sock.settimeout(.25)
+                    if sock.connect_ex(('127.0.0.1',n['port'])) == 0:
+                        return
         time.sleep(.1)
     raise Fail('节点未恢复监听')
 
@@ -1392,7 +1407,7 @@ def rollback_limits(n, *, boot=False):
     verify_proxycfg(old)
     if not boot and prev['active'] and old['expires']>time.time() and ready(old):
         systemctl('restart',service(old))
-        verify_running(old)
+        verify_running(old, blocked=exhausted(old))
     old.pop('limit_pending')
     atomic_json(nodefile(n['id']),old)
     n.clear()
@@ -1412,6 +1427,8 @@ def set_limits(n,args):
     if current==updated:
         print('连接限制未变化，无需重启')
         return
+    if exhausted(n):
+        raise Fail('流量配额已耗尽，请先恢复余额再修改连接限制；未重启节点')
     active=systemctl('is-active','--quiet',service(n),required=False) is not None
     previous=dict(current,instance=n['instance'],active=active,had_rate='connection_rate' in n)
     n.update(updated,limit_pending=previous)

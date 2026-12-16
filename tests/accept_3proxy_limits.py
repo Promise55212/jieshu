@@ -157,6 +157,25 @@ def lab(core, ports):
         core["socks_handshake"](n)
     print("PASS rollback: metadata, config, other service and both authenticated CONNECTs")
 
+    def quota(action, value):
+        subprocess.run(["socks5", action, target["id"], value, "--confirm-reset"], check=True)
+
+    quota("pq-set", "1")
+    quota("pq-remaining", "0")
+    try:
+        frozen = service_state(core, target)
+        result = subprocess.run(["socks5", "limits-set", target["id"], "--defaults", "--confirm"],
+                                capture_output=True, text=True, timeout=15)
+        check(result.returncode and "耗尽" in result.stderr, "wrong refusal reason")
+        check(frozen == service_state(core, target), "zero quota edit restarted the service")
+        check("limit_pending" not in core["node"](target["id"]), "stranded limit transaction")
+    finally:
+        quota("pq-remaining", "0.0078125")
+    check(core["node"](target["id"])["quota"]["saved"] == 1024**3 - 8 * 1024**2, "8 MiB balance")
+    core["socks_handshake"](changed)
+    check(b == service_state(core, other), "control service changed")
+    print("PASS zero quota refused before restart, 8 MiB restored and authenticated CONNECT succeeded")
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
