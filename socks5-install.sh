@@ -42,7 +42,7 @@ if [[ "$ACTION" != deps ]];then
   expected_traffic="d3e75d37c3c4543944d073257b158b01651fab37243b38682ddd0516787f3cd8"
   expected_audit="ccfe64b5c940e24ed3ee19ab8aedf526880dc44d730a36cb0e6e09f6f946f537"
   actual_audit="$(sha256sum "$SRC_DIR/socks5-audit.py" | awk '{print $1}')"
-  printf '%s  %s\n' "9a35c0fa2b02d9650d326c74d4b79e8ae62e42b0cb77a748d1445ce4ab42fdf8" "$SRC_DIR/jieshu-portstate.py" | sha256sum -c --status || { echo '端口管理工具 SHA256 不匹配' >&2; exit 1; }
+  printf '%s  %s\n' "936d54e986bbe3ae5eea1afb04296d9394ca70a4726acae685516fa4cd1b90df" "$SRC_DIR/jieshu-portstate.py" | sha256sum -c --status || { echo '端口管理工具 SHA256 不匹配' >&2; exit 1; }
   actual_core="$(sha256sum "$SRC_DIR/socks5.py" | awk '{print $1}')"
   actual_traffic="$(sha256sum "$SRC_DIR/socks5-traffic.py" | awk '{print $1}')"
   [[ "$actual_audit" == "$expected_audit" ]] || { echo 'socks5-audit.py SHA256 不匹配；停止安装' >&2;exit 1; }

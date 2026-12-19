@@ -15,6 +15,7 @@ import time
 
 LOCK = Path("/run/lock/jieshu-ports.lock")
 VLESS = Path("/var/lib/vless-reality")
+HY2 = Path("/var/lib/hy2")
 SOCKS = Path("/var/lib/socks5-manager")
 WHITE = Path("/etc/jsh-whitelist")
 PAUSES = Path("/var/lib/jieshu/node-pauses")
@@ -276,6 +277,13 @@ def inspect_ports():
     for path in [VLESS / "main/main.env", *(VLESS / "temp").glob("*.env")]:
         if path.exists():
             add(env_record(path)["PORT"], "VLESS 节点")
+    # Both protocols share port-wide policies. Reserve registered HY2 nodes
+    # even during restarts, before the UDP listener becomes visible to ss.
+    main = HY2 / "main/main.env"
+    if main.is_file():
+        add(env_record(main)["MAIN_PORT"], "HY2 节点")
+    for path in (HY2 / "temp").glob("hy2-temp-*.env"):
+        add(env_record(path)["PORT"], "HY2 节点")
     for path in (SOCKS / "nodes").glob("*.json"):
         add(json.loads(path.read_text(encoding="utf-8"))["port"], "SOCKS5 节点")
     for sub in ("quota", "iplimit"):

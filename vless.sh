@@ -174,6 +174,8 @@ MAIN_LOCK_FILE="/run/vless-reality/main-install.lock"
 
 TX_ACTIVE=0
 TX_DIR=""
+TX_XRAY_REPLACING=0
+XRAY_TEMP_RESTART_NOTICE=0
 OLD_SERVICE_ACTIVE=0
 OLD_SERVICE_ENABLED=""
 
@@ -666,7 +668,7 @@ UNIT
 
 install_xray_binary() {
   prefetch_xray_release
-  local work_dir staged
+  local work_dir staged live=/usr/local/bin/xray has_temps=0 reuse=0
   work_dir="$(mktemp -d "${XRAY_CACHE_DIR}/extract.XXXXXX")"
   extract_xray_binary_from_zip "$XRAY_SELECTED_ZIP" "$work_dir"
   [[ -s "${work_dir}/xray" ]] || die "解压后的 xray 二进制为空"
@@ -686,12 +688,31 @@ install_xray_binary() {
   # so a later watchdog/reboot cannot discover an incompatibility too late.
   for active_cfg in "${XRAY_CONFIG_DIR}"/vless-temp-*.json; do
     [[ -f "$active_cfg" ]] || continue
+    has_temps=1
     "$staged" run -test -config "$active_cfg" >/dev/null \
       || die "新 Xray 无法加载临时节点配置：${active_cfg}；拒绝替换二进制"
   done
-  mv -f "$staged" /usr/local/bin/xray
+  # Replacing an identical executable detaches /proc/PID/exe for every
+  # running temporary node. qianyi correctly rejects those stale listeners.
+  if [[ -f "$live" && ! -L "$live" && "$(stat -c '%u:%g:%a' "$live")" == 0:0:755 ]]; then
+    if cmp -s -- "$live" "$staged"; then
+      reuse=1
+    elif (( $? != 1 )); then
+      die "无法比较 Xray 程序文件，未执行替换"
+    fi
+  fi
+  if (( reuse )); then
+    rm -f -- "$staged"
+    echo "✓ Xray 文件与校验后的版本一致，保留现有程序文件"
+  else
+    if [[ -e "$live" || -L "$live" ]]; then
+      XRAY_TEMP_RESTART_NOTICE=$has_temps
+    fi
+    TX_XRAY_REPLACING=1
+    mv -fT -- "$staged" "$live"
+  fi
   rm -rf "$work_dir"
-  /usr/local/bin/xray version
+  "$live" version
 }
 
 write_main_config() {
@@ -925,7 +946,14 @@ rollback_transaction() {
   fi
   systemctl disable xray.service >/dev/null 2>&1 || true
 
-  tx_restore_file /usr/local/bin/xray xray.bin
+  # Only a completed rename consumed the staged file. Restoring an
+  # untouched executable from a copy would detach running temporary nodes.
+  if (( TX_XRAY_REPLACING )) && [[ ! -e /usr/local/bin/xray.new.$$ ]]; then
+    tx_restore_file /usr/local/bin/xray xray.bin
+    if (( XRAY_TEMP_RESTART_NOTICE )); then
+      echo "⚠️  已尝试恢复 Xray 备份。迁移前请核对并逐个重启仍在使用旧文件的临时节点。" >&2
+    fi
+  fi
   tx_restore_file "$XRAY_CONFIG_FILE" config.json
   tx_restore_file "$XRAY_UNIT_FILE" xray.service
   tx_restore_file "$MAIN_STATE_FILE" main.env
@@ -1140,6 +1168,9 @@ main() {
   echo
   echo "✅ 主节点安装完成"
   echo "   Xray 版本: ${XRAY_SELECTED_VERSION}"
+  if (( XRAY_TEMP_RESTART_NOTICE )); then
+    echo "⚠️  Xray 文件已替换。仍在使用旧程序的临时节点需在维护窗口逐个重启，再用 qianyi 迁移。" >&2
+  fi
   echo "   IPv4 域名: ${PUBLIC_DOMAIN}"
   echo "   临时 IPv6 节点可通过 IP_VERSION=6 创建。"
 }
@@ -1162,7 +1193,7 @@ need_basic_tools
 install_defaults
 
 PORT_TOOL=/usr/local/lib/jieshu-portstate.py
-PORT_TOOL_HASH="9a35c0fa2b02d9650d326c74d4b79e8ae62e42b0cb77a748d1445ce4ab42fdf8"
+PORT_TOOL_HASH="936d54e986bbe3ae5eea1afb04296d9394ca70a4726acae685516fa4cd1b90df"
 if ! printf '%s  %s\n' "$PORT_TOOL_HASH" "$PORT_TOOL" | sha256sum -c --status; then
   source_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
   install -d -m 0755 /usr/local/lib

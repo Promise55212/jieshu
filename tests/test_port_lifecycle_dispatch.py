@@ -18,6 +18,28 @@ spec.loader.exec_module(policy)
 
 
 class PolicyDispatchTests(unittest.TestCase):
+    def test_hy2_nodes_reserve_their_ports_without_udp_listeners(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "main").mkdir()
+            (root / "temp").mkdir()
+            (root / "main/main.env").write_text("MAIN_PORT=443\n")
+            node = root / "temp/hy2-temp-tmp-offline.env"
+            node.write_text("PORT=40000\n")
+
+            def no_listeners(*args):
+                return Mock(stdout="" if args[0] == "ss" else "[]")
+
+            with patch.multiple(policy, HY2=root, VLESS=root / "vless", SOCKS=root / "socks",
+                                WHITE=root / "white", PAUSES=root / "pauses", TBF=root / "tbf",
+                                ruleset=lambda: [], run=no_listeners):
+                occupied = policy.inspect_ports()
+                for port in (443, 40000):
+                    self.assertIn("HY2 节点", occupied[port])
+                    self.assertFalse(policy.eligible_to_keep(port, occupied[port]))
+                node.unlink()
+                self.assertNotIn("HY2 节点", policy.inspect_ports().get(40000, ()))
+
     def test_manage_reaches_the_command_and_propagates_failure(self):
         owner = "b" * 32
         with patch.object(sys, "argv", ["ports", "manage", "443", owner, "command"]), \

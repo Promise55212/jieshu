@@ -1385,6 +1385,10 @@ curl -fsSL 'https://raw.githubusercontent.com/Promise55212/jieshu/main/vless.sh'
 bash /root/onekey_reality_ipv4.sh
 ```
 
+重新应用主配置会重启主服务。若校验后的 Xray 与已安装的普通文件逐字节一致，且文件属于 `root:root`、权限为 `0755`，安装器会保留原文件，运行中的临时节点可继续使用它。
+
+若安装器提示已替换 Xray，或之前用旧版安装器替换过程序文件，请在迁移前用 `vless_audit.sh` 核对节点，在维护窗口逐个重启仍使用旧文件的临时服务。重启会中断该节点现有连接。`qianyi` 会检查监听进程与已安装程序是否指向同一文件。
+
 #### 每日流量统计
 
 已安装统计组件时，在 **VLESS VPS** 重新执行以下命令即可更新：
